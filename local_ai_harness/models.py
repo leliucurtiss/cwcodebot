@@ -16,10 +16,22 @@ class ChatMessage(BaseModel):
 class ChatCompletionRequest(BaseModel):
     model: str | None = None
     messages: list[ChatMessage]
-    stream: bool = False
+    stream: bool = True
     temperature: float | None = None
     max_tokens: int | None = None
     context_files: list[str] = Field(default_factory=list)
+
+    class Config:
+        extra = "allow"
+
+
+class CompletionRequest(BaseModel):
+    model: str | None = None
+    prompt: str
+    stream: bool = False
+    temperature: float | None = None
+    max_tokens: int | None = None
+    stop: str | list[str] | None = None
 
     class Config:
         extra = "allow"
