@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import json
 import uuid
+import re
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, Response
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Response, Request
 from fastapi.responses import StreamingResponse
 
 from .config import AppConfig, load_config
@@ -21,6 +21,8 @@ from .models import (
     DebugContextRequest,
     ProjectCreateRequest,
     ProjectMemoryUpdate,
+    MessagesRequest,
+    ChatMessage,
 )
 from .session import SessionManager
 from .storage import Storage
@@ -41,11 +43,10 @@ def print_messages(messages, label):
         total_char_size += message_size
 
         # Print message with newline handling
-        # print(f"{label} {i+1}: (Size: {message_size} chars)\n{message}\n")
+        # print(f"{label} {i+1}: (Size: {message_size} chars)\n{message[:50]}\n")
 
-    # Print total character size
-    print(f"INFO: Total {label}s: {len(messages)}")
-    print(f"INFO: Total character size: {total_char_size} chars\n")
+    # Print Total requests total character size
+    # print(f"INFO: Total {label}s: {len(messages)} with {total_char_size} chars")
 
 def create_app(config_path: str | None = None, config: AppConfig | None = None, gateway: MaasGateway | None = None) -> FastAPI:
     cfg = config or load_config(config_path)
@@ -65,6 +66,30 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
     app.state.memory_manager = memory_manager
     app.state.gateway = maas
 
+    # @app.middleware("http")
+    # async def log_requests(request: Request, call_next):
+    #     print(f"\\n--- Incoming Request ---")
+    #     print(f"Method: {request.method}")
+    #     print(f"URL: {request.url}")
+    #     print(f"Headers: {dict(request.headers)}")
+        
+    #     body = await request.body()
+    #     if body:
+    #         # Print only a small portion of the body to avoid log bloat
+    #         print(f"Body: {body[:1000].decode('utf-8', errors='replace')}...")
+    #     else:
+    #         print(f"Body: [Empty]")
+        
+    #     # We must wrap the body back into the request so subsequent handlers can read it
+    #     async def receive():
+    #         return {"type": "http.request", "body": body}
+    #     request._receive = receive
+        
+    #     response = await call_next(request)
+    #     print(f"Response Status: {response.status_code}")
+    #     print(f"--- End Request ---\\n")
+    #     return response
+
     @app.get("/health")
     async def health() -> dict[str, Any]:
         return {
@@ -79,21 +104,85 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
         return await maas.list_models()
 
     @app.get("/v1/api/hello")
+    @app.get("/api/hello")
     async def api_hello():
         """Handshake endpoint for Claude Code / Anthropic compatibility check."""
-        return {"status": "ok"}
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).strftime('%a, %d %b %Y %H:%M:%S GMT')
+        return Response(
+            content=json.dumps({"status": "ok"}),
+            media_type="application/json",
+            headers={
+                "x-amzn-request-id": uuid.uuid4().hex,
+                "server": "cloudflare",
+                "date": now,
+                "content-type": "application/json",
+                "connection": "keep-alive",
+                "access-control-allow-origin": "*",
+                "access-control-allow-methods": "GET, POST, HEAD, OPTIONS",
+                "access-control-allow-headers": "*"
+            }
+        )
+
+    async def _prepare_chat_context(
+        messages: list[ChatMessage],
+        project_id: str | None,
+        conversation_id: str | None,
+        context_files: list[str] | None = None,
+    ) -> tuple[Any, Any, list[dict[str, str]]]:
+        """
+        Common logic to resolve session, load memory, build context, and save messages.
+        Returns (session, payload_messages, original_messages).
+        """
+        session = session_manager.resolve(project_id, conversation_id)
+        memory = memory_manager.load(session.project, session.conversation)
+        stored = storage.list_messages(session.conversation.id)
+        
+        try:
+            built = context_builder.build(
+                session.project, 
+                memory, 
+                stored, 
+                messages, 
+                context_files or []
+            )
+        except ValueError as e:
+            print(f"Context building error: {e}")
+            raise
+
+        # Circuit Breaker: Detect repetition in the built context
+        from .context import detect_repetition
+        is_repeated, reason = detect_repetition(built.messages)
+        if is_repeated:
+            print(f"DEBUG: [Circuit Breaker] Repetition detected! Reason: {reason}. Injecting warning.")
+            built.messages.append({
+                "role": "system", 
+                "content": "Warning: You are repeating yourself. Stop performing the same action and try a different approach or summarize your findings."
+            })
+
+        for msg in messages:
+            if msg.role in {"user", "assistant"}:
+                content = message_content_to_text(msg.content)
+                # Avoid duplicating messages already in storage
+                if not any(m.role == msg.role and m.content == content for m in stored):
+                    storage.add_message(session.conversation.id, msg.role, content)
+        
+        return session, built.messages, messages
 
     # HEAD handler
     @app.head("/v1/api/hello")
+    @app.head("/api/hello")
     async def api_hello_head():
         """
         HEAD request handler — returns only headers, no body.
         """
         # 200 OK with no body
-        return Response(status = 200)
+        return Response(status_code=200)
 
     @app.post("/v1/completions")
     async def completions(req: CompletionRequest) -> dict[str, Any]:
+        # ...existing code... (I will use a larger block to be safe)
+
         # print(f"DEBUG: [Route] Received completion request: {req.prompt[:100]}")
         # Wrap the completion prompt into a chat request
         # We use a system prompt to force the model into 'completion mode'
@@ -128,7 +217,7 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
         chat_payload = {
             "model": req.model or cfg.maas.default_model,
             "messages": [
-                {"role": "system", "content": "You are a code completion engine. Your task is to provide the immediate next tokens of code that logically follow the provided prompt. Do not explain, do not apologize, do not wrap in markdown blocks. Provide ONLY the code completion."},
+                # {"role": "system", "content": "You are a code completion engine. Your task is to provide the immediate next tokens of code that logically follow the provided prompt. Do not explain, do not apologize, do not wrap in markdown blocks. Provide ONLY the code completion."},
                 {"role": "user", "content": prompt}
             ],
             "temperature": req.temperature if req.temperature is not None else 0.0,
@@ -170,65 +259,30 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
         x_harness_conversation_id: str | None = Header(default=None),
     ) -> Any:
         # # Print the messages and their length
-        # print_messages(req.messages,"request")
+        print_messages(req.messages,"request")
 
-        session = session_manager.resolve(x_harness_project_id, x_harness_conversation_id)
-        memory = memory_manager.load(session.project, session.conversation)
-        stored = storage.list_messages(session.conversation.id)
-        context_files = req.context_files or []
-
-        try:
-            built = context_builder.build(session.project, memory, stored, req.messages, context_files)
-        except ValueError as e:
-            print(f"Context building error: {e}")
-            raise
-
-        for msg in req.messages:
-            if msg.role in {"user", "assistant"}:
-                storage.add_message(session.conversation.id, msg.role, message_content_to_text(msg.content))
+        session, built_messages, _ = await _prepare_chat_context(
+            req.messages, x_harness_project_id, x_harness_conversation_id, req.context_files
+        )
 
         payload = req.model_dump(exclude_none=True)
         payload["model"] = req.model or cfg.maas.default_model
         payload["max_tokens"] = cfg.context.model_context_max
-        payload["messages"] = built.messages
-
-        # payload.pop("tools",None)
-        # # The simplest possible tool definition
-        # test_functions = [
-        #     {
-        #         "name": "get_weather",
-        #         "description": "Get the weather",
-        #         "parameters": {
-        #             "type": "object",
-        #             "properties": {
-        #                 "location": {
-        #                     "type": "string", 
-        #                     "description": "The city"
-        #                 }
-        #             },
-        #             "required": ["location"]
-        #         }
-        #     }
-        # ]
-        # payload["functions"] = test_functions
-        # payload.pop("tools", None)
-        # # payload.pop("parallel_tool_calls", None)
-        # # payload.pop("stream_options", None)
-        # # payload.pop("context_files", None)
-        # payload = {
-        #     "model": req.model,
-        #     "messages": built.messages,
-        #     "stream": req.stream if req.stream is not None else False,
-        #     "temperature": req.temperature if req.temperature is not None else 0.7,
-        # }
+        payload["messages"] = built_messages
+        # print(f"DEBUG: Payload keys: {list(payload.keys())}")
+      
         if req.stream:
             # --- DIAGNOSTIC LOGGING START ---
             # print(f"Model: {payload['model']}")
-            total_size = sum(len(msg.get('content', '')) for msg in payload['messages'])
-            print(f"\nINFO: Total constructed message size: {total_size} characters")
-            # print(f"DEBUG: FINAL_CONSTRUCTED_MESSAGES: {payload['messages']}")
+            params = {k: v for k, v in payload.items() if k != 'messages' and k != 'model'}
+            paramSize = sum(len(str(v)) for v in params.values())
+            # print(f"INFO: Param total:{paramSize} chars")
+
+            total_payload_size = len(json.dumps(payload))
+            print(f"INFO: Total payload size: {total_payload_size} characters")
+
+            # print(f"      SYS: {str(payload['messages'])[4800:4880]}")
             # This prints hyperparameters like temperature, top_p, etc.
-            # print(f"Parameters: { {k: v for k, v in payload.items() if k != 'messages' and k != 'model'} }")
             # print("="*80 + "\n")
             # --- DIAGNOSTIC LOGGING END ---
             async def stream() -> Any:
@@ -236,9 +290,16 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
                 buffer = b""
                 pending_content = ""
                 text_tool_call = False
+                pending_reasoning = ""
+                text_tool_call_reasoning = False
 
                 # Markers for tool detection
-                tool_markers = ["TOOL_NAME:", "```tool", "```json"]
+                tool_markers = ["TOOL_NAME:", "```tool", "tool_code", "tool_call", "tool\n", "Action:", "Action Input:"]
+                # Regex for tool_name{...} format
+                tool_name_brace_pattern = r'^[a-zA-Z_][a-zA-Z0-9_]*\s*\{'
+                # Regex for tool_name(...) format
+                tool_name_paren_pattern = r'^[a-zA-Z_][a-zA-Z0-9_]*\s*\('
+                # tool_markers = ["TOOL_NAME:", "```tool", "<tool_code>", "<function_name>"]
 
                 async for chunk in maas.stream_chat_completion(payload):
                     buffer += chunk
@@ -251,19 +312,35 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
 
                         if line == "data: [DONE]":
                             # Final Flush: Handle remaining buffer
+                            # 1. Handle text_tool_call in reasoning
+                            if text_tool_call_reasoning:
+                                # FIX: Unpack the tuple (translated, remaining)
+                                translated_r, remaining_r = _translate_tool_call(pending_reasoning)
+                                if translated_r:
+                                    yield f"data: {translated_r}\n\n".encode("utf-8")
+                                    if remaining_r:
+                                        yield _reason_sse(remaining_r)
+                                elif pending_reasoning:
+                                    yield _reason_sse(pending_reasoning)
+                            elif pending_reasoning:
+                                yield _reason_sse(pending_reasoning)
+                            pending_reasoning = ""
+                            text_tool_call_reasoning = False
+
+                            # 2. Handle text_tool_call in Contents
                             if text_tool_call:
-                                translated = _translate_tool_call(pending_content)
+                                # FIX: Unpack the tuple (translated, remaining)
+                                translated, remaining_c = _translate_tool_call(pending_content)
                                 if translated:
                                     yield f"data: {translated}\n\n".encode("utf-8")
+                                    if remaining_c:
+                                        yield _content_sse(remaining_c)
                                 elif pending_content:
                                     yield _content_sse(pending_content)
                             elif pending_content:
                                 yield _content_sse(pending_content)
                             pending_content = ""
                             text_tool_call = False
-                            yield raw_line + b"\n"
-                            continue
-
                         try:
                             chunk_json = json.loads(line[6:].strip())
                         except json.JSONDecodeError:
@@ -276,47 +353,101 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
                             # 1. Handle Reasoning (Thinking)
                             reasoning = delta.get("reasoning_content")
                             if reasoning:
-                                yield _reason_sse(reasoning)
+                                pending_reasoning += reasoning
+                                
+                                # --- REPETITION DETECTION START ---
+                                if len(pending_reasoning) > 100:
+                                    from .context import detect_repetition
+                                    is_repeated, reason = detect_repetition([{"role": "assistant", "content": pending_reasoning}])
+                                    if is_repeated:
+                                        print(f"CRITICAL: [Circuit Breaker] Repetition detected in reasoning! Breaking stream.")
+                                        # We can't easily "reset" the MAAS call from here, but we can stop the stream
+                                        # and send a final warning to the user/client.
+                                        yield f"data: {json.dumps({'choices': [{'delta': {'content': '\\n\\n[Circuit Breaker: Repetition detected. Stopping generation.]'}}]})}\n\n".encode("utf-8")
+                                        return 
+                                # --- REPETITION DETECTION END ---
+
+                                if not text_tool_call_reasoning:
+                                    stripped_r = pending_reasoning.lstrip()
+                                    if any(stripped_r.startswith(m) for m in tool_markers):
+                                        text_tool_call_reasoning = True
+                                    elif not (stripped_r.startswith('T') or stripped_r.startswith('`') or stripped_r.startswith('<')):
+                                        yield _reason_sse(pending_reasoning)
+                                        pending_reasoning = ""
+                                    elif len(pending_reasoning) > max(len(m) for m in tool_markers) + 10:
+                                        yield _reason_sse(pending_reasoning)
+                                        pending_reasoning = ""
+                                
                                 if not thought_header_printed:
-                                    print("\n--- Thinking ---", flush=True)
+                                    print(f"\n--- Thinking --- len {len(reasoning)} of {reasoning[0:50]} ", flush=True)
                                     thought_header_printed = True
-                                # print(reasoning, end="", flush=True)
 
                             # 2. Handle Native Tool Calls (Pass-through)
                             tool_calls = delta.get("tool_calls")
                             if tool_calls:
                                 yield _tool_calls_sse(tool_calls)
 
-                            # 2. Handle Content (and Text-to-Tool Translation)
+                            # 3. Handle Content (and Text-to-Tool Translation)
                             content = delta.get("content")
                             if isinstance(content, str) and content:
                                 pending_content += content
 
+                                # --- REPETITION DETECTION START ---
+                                if len(pending_content) > 100:
+                                    from .context import detect_repetition
+                                    is_repeated, reason =  detect_repetition([{"role": "assistant", "content": pending_content}])
+                                    if is_repeated:
+                                        print(f"CRITICAL: [Circuit Breaker] Repetition detected in content! Breaking stream.")
+                                        yield f"data: {json.dumps({'choices': [{'delta': {'content': '\\n\\n[Circuit Breaker: Repetition detected. Stopping generation.]'}}]})}\n\n".encode("utf-8")
+                                        return
+                                # --- REPETITION DETECTION END ---
+
                                 if not text_tool_call:
-                                    # Decision Logic: Is this a tool call or just text?
-                                    if any(pending_content.startswith(m) for m in tool_markers):
+                                    # 1. Create a stripped version for detection only
+                                    stripped = pending_content.lstrip()
+
+                                    # 2. Check if the stripped content starts with any of our markers
+                                    if any(stripped.startswith(m) for m in tool_markers) or re.match(tool_name_brace_pattern, stripped):
                                         text_tool_call = True
-                                    elif not (pending_content.startswith('T') or pending_content.startswith('`')):
+                                    # 3. Buffer if it starts with any character that COULD be a marker (T, `, or <)
+                                    elif not (stripped.startswith('T') or stripped.startswith('`') or stripped.startswith('<')):
                                         # Definitely not a marker, flush immediately
                                         yield _content_sse(pending_content)
-                                        # print(pending_content, end="", flush=True)
                                         pending_content = ""
-                                    elif len(pending_content) > max(len(m) for m in tool_markers):
-                                        # Buffered enough to know it's not a marker
+                                    elif len(pending_content) > max(len(m) for m in tool_markers) + 10:
+                                        # Buffered enough to know it's not a marker (added padding for whitespace)
                                         yield _content_sse(pending_content)
-                                        # print(f"{pending_content}", end="", flush=True)
                                         pending_content = ""
                                 else:
-                                    # We are in tool mode, just accumulate
-                                    # print(content, end="", flush=True)
+                                    # We are in text_tool_call translating, just accumulate
+                                    print(content, end="", flush=True)
                                     pass
 
                             # 3. Handle Finish Reason
                             if choice.get("finish_reason") is not None:
+                                if text_tool_call: 
+                                    print(f"DEBUG: We are finishing with tool call {text_tool_call}")
+
+                                # 3.1 Handle text_tool_call in reasoning
+                                if text_tool_call_reasoning:
+                                    translated_r, remaining_r = _translate_tool_call(pending_reasoning)
+                                    if translated_r:
+                                        yield f"data: {translated_r}\n\n".encode("utf-8")
+                                        if remaining_r:
+                                            yield _reason_sse(remaining_r)
+                                    elif pending_reasoning:
+                                        yield _reason_sse(pending_reasoning)
+                                elif pending_reasoning:
+                                    yield _reason_sse(pending_reasoning)
+                                pending_reasoning = ""
+                                text_tool_call_reasoning = False                                
+                                # 3.2 Handle text_tool_call in content
                                 if text_tool_call:
-                                    translated = _translate_tool_call(pending_content)
+                                    translated, remaining_c = _translate_tool_call(pending_content)
                                     if translated:
                                         yield f"data: {translated}\n\n".encode("utf-8")
+                                        if remaining_c:
+                                            yield _content_sse(remaining_c)
                                     elif pending_content:
                                         yield _content_sse(pending_content)
                                 elif pending_content:
@@ -327,11 +458,25 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
                                 text_tool_call = False
 
                 # Final Cleanup for any trailing buffer
+                if pending_reasoning:
+                    if text_tool_call_reasoning:
+                        translated_r, remaining_r = _translate_tool_call(pending_reasoning)
+                        if translated_r:
+                            yield f"data: {translated_r}\n\n".encode("utf-8")
+                            if remaining_r:
+                                yield _reason_sse(remaining_r)
+                        else:
+                            yield _reason_sse(pending_reasoning)
+                    else:
+                        yield _reason_sse(pending_reasoning)
+
                 if pending_content:
                     if text_tool_call:
-                        translated = _translate_tool_call(pending_content)
+                        translated, remaining_c = _translate_tool_call(pending_content)
                         if translated:
                             yield f"data: {translated}\n\n".encode("utf-8")
+                            if remaining_c:
+                                yield _content_sse(remaining_c)
                         else:
                             yield _content_sse(pending_content)
                     else:
@@ -347,35 +492,149 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
             storage.add_message(session.conversation.id, "assistant", assistant_text)
         return response
 
-    @app.post("/harness/projects")
+    @app.post("/v1/messages")
+    @app.post("/messages")
+    async def messages(
+        req: MessagesRequest,
+        x_harness_project_id: str | None = Header(default=None),
+        x_harness_conversation_id: str | None = Header(default=None),
+    ) -> Any:
+        """
+        Anthropic Messages API wrapper for Claudecode compatibility.
+        """
+        # 1. Translate Anthropic request to internal format
+        # Anthropic separates system prompt from messages
+        print(f"This is message from Claude {req.messages}")
+        internal_messages = list(req.messages)
+        if req.system:
+            # We prepend the system prompt to the messages list for our ContextBuilder
+            internal_messages.insert(0, ChatMessage(role="system", content=req.system))
+
+        # 2. Prepare context and save messages
+        session, built_messages, _ = await _prepare_chat_context(
+            internal_messages, x_harness_project_id, x_harness_conversation_id
+        )
+
+        # 3. Build payload for MAAS (OpenAI format)
+        payload = {
+            "model": req.model or cfg.maas.default_model,
+            "messages": built_messages,
+            "max_tokens": req.max_tokens or cfg.context.model_context_max,
+            "temperature": req.temperature,
+            "stream": req.stream,
+        }
+
+        if req.stream:
+            async def anthropic_stream() -> Any:
+                # We wrap the OpenAI stream into Anthropic SSE events
+                msg_id = f"msg_{uuid.uuid4().hex[:12]}"
+                
+                # 1. message_start
+                yield f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': msg_id, 'role': 'assistant', 'model': payload['model']}})}\n\n".encode("utf-8")
+                
+                # 2. content_block_start (assuming first block is text)
+                yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}})}\n\n".encode("utf-8")
+
+                block_index = 0
+                current_block_type = "text"
+                
+                async for chunk in maas.stream_chat_completion(payload):
+                    if not chunk.startswith(b"data: "):
+                        continue
+                    
+                    line = chunk.decode("utf-8").strip()
+                    if line == "data: [DONE]":
+                        # Finalize blocks and message
+                        yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': block_index})}\n\n".encode("utf-8")
+                        yield f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}})}\n\n".encode("utf-8")
+                        yield b"event: message_stop\ndata: {}\n\n"
+                        return
+                    
+                    try:
+                        data = json.loads(line[6:])
+                        delta = data.get("choices", [{}])[0].get("delta", {})
+                        
+                        # Handle Reasoning (Thinking)
+                        reasoning = delta.get("reasoning_content")
+                        if reasoning:
+                            yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_index, 'delta': {'type': 'text_delta', 'text': reasoning}})}\n\n".encode("utf-8")
+
+                        # Handle Content
+                        content = delta.get("content")
+                        if content:
+                            yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_index, 'delta': {'type': 'text_delta', 'text': content}})}\n\n".encode("utf-8")
+                        
+                        # Handle Tool Calls (Native OpenAI format)
+                        tool_calls = delta.get("tool_calls")
+                        if tool_calls:
+                            if current_block_type == "text":
+                                yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': block_index})}\n\n".encode("utf-8")
+                                block_index += 1
+                                current_block_type = "tool_use"
+                            
+                            for tc in tool_calls:
+                                tc_id = tc.get("id", f"tool_{uuid.uuid4().hex[:12]}")
+                                name = tc.get("function", {}).get("name", "unknown")
+                                args = tc.get("function", {}).get("arguments", "")
+                                
+                                yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': block_index, 'content_block': {'type': 'tool_use', 'id': tc_id, 'name': name, 'input': {}}})}\n\n".encode("utf-8")
+                                yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_index, 'delta': {'type': 'input_json_delta', 'partial_json': args}})}\n\n".encode("utf-8")
+                                yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': block_index})}\n\n".encode("utf-8")
+                                block_index += 1
+                    except Exception as e:
+                        print(f"DEBUG: SSE Translation Error: {e}")
+                        continue
+                return
+
+            return StreamingResponse(anthropic_stream(), media_type="text/event-stream")
+
+        # Non-streaming response
+        response = await maas.chat_completion(payload)
+        assistant_text = _extract_assistant_text(response)
+        if assistant_text:
+            storage.add_message(session.conversation.id, "assistant", assistant_text)
+        
+        # Translate OpenAI response to Anthropic format
+        return {
+            "id": f"msg_{uuid.uuid4().hex[:12]}",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": assistant_text}],
+            "model": payload["model"],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 0, "output_tokens": 0}
+        }
+
+    @app.post("/v1/projects")
     async def create_project(req: ProjectCreateRequest) -> dict[str, Any]:
         project_id = req.project_id or f"proj-{uuid.uuid4().hex[:12]}"
         root_path = str(Path(req.root_path).expanduser().resolve()) if req.root_path else str(cfg.workspace.root)
         project = storage.get_or_create_project(project_id, root_path, req.memory_summary)
         return project.__dict__
 
-    @app.get("/harness/projects/{project_id}")
+    @app.get("/v1/projects/{project_id}")
     async def get_project(project_id: str) -> dict[str, Any]:
         project = storage.get_project(project_id)
         if not project:
             raise HTTPException(404, "Project not found")
         return project.__dict__
 
-    @app.put("/harness/projects/{project_id}/memory")
+    @app.put("/v1/projects/{project_id}/memory")
     async def update_project_memory(project_id: str, req: ProjectMemoryUpdate) -> dict[str, Any]:
         if not storage.get_project(project_id):
             raise HTTPException(404, "Project not found")
         project = memory_manager.update_project_memory(project_id, req.memory_summary)
         return project.__dict__
 
-    @app.post("/harness/conversations")
+    @app.post("/v1/conversations")
     async def create_conversation(req: ConversationCreateRequest) -> dict[str, Any]:
         if not storage.get_project(req.project_id):
             raise HTTPException(404, "Project not found")
         conv = storage.get_or_create_conversation(req.conversation_id, req.project_id)
         return conv.__dict__
 
-    @app.get("/harness/conversations/{conversation_id}")
+    @app.get("/v1/conversations/{conversation_id}")
     async def get_conversation(conversation_id: str) -> dict[str, Any]:
         conv = storage.get_conversation(conversation_id)
         if not conv:
@@ -383,14 +642,14 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
         messages = [msg.__dict__ for msg in storage.list_messages(conversation_id, limit=500)]
         return {"conversation": conv.__dict__, "messages": messages}
 
-    @app.put("/harness/conversations/{conversation_id}/memory")
+    @app.put("/v1/conversations/{conversation_id}/memory")
     async def update_conversation_memory(conversation_id: str, req: ConversationMemoryUpdate) -> dict[str, Any]:
         if not storage.get_conversation(conversation_id):
             raise HTTPException(404, "Conversation not found")
         conv = memory_manager.update_conversation_memory(conversation_id, req.memory_summary)
         return conv.__dict__
 
-    @app.post("/harness/debug/context")
+    @app.post("/v1/debug/context")
     async def debug_context(req: DebugContextRequest) -> dict[str, Any]:
         session = session_manager.resolve(req.project_id, req.conversation_id)
         memory = memory_manager.load(session.project, session.conversation)
@@ -422,102 +681,213 @@ def _reason_sse(content: str) -> bytes:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode("utf-8")
 
 def _content_sse(content: str) -> bytes:
+    # print({content})
     event = {"choices": [{"delta": {"content": content}}]}
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode("utf-8")
 
 def _tool_calls_sse(tool_calls: Any) -> bytes:
-    print(f"INFO: native tool call",tool_calls)
+    print(f"INFO: {tool_calls[:50]}")
     event = {"choices": [{"delta": {"tool_calls": tool_calls}}]}
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode("utf-8")
 
-def _translate_tool_call(raw_text: str) -> str | None:
+def _translate_tool_call(raw_text: str) -> tuple[str | None, str]:
     """
-    Translates MaaS text format:
-    # 1st examp
-    ```
-    TOOL_NAME: read_file
-    BEGIN_ARG: filePath
-    "/path/to/file"
-    END_ARG
-    ```
-    # or 2nd example
-    ```
-    tool
-    {
-        "command": "file_glob_search",
-        "parameters": {
-            "pattern": "app.py"
-        }
-    }
-    ``` 
-    #3rd example 
-    ```tool```tool```tool```tool```tool```tool```tool{"command": "read_file","parameters": {"filepath": "local_ai_harness/app.py"}}```
+    Translates MaaS text format into OpenAI tool call SSE.
+    Returns (translated_json_or_none, remaining_text).
+    """
+    print(f"DEBUG: translating tool calls: \n{raw_text[:50]}")
 
-    """   
-# --- Strategy 1: Try to extract JSON (Handles Format 2 & 3) ---
-    print(f"DEBUG: translating tool calls: \n {raw_text} ...\n")
-    if any(m in raw_text for m in ["```tool", "```json"]) or raw_text.startswith("{"):
+    # --- Strategy 0: Action/Action Input format (ReAct style) ---
+    if "Action:" in raw_text and "Action Input:" in raw_text:
         try:
-            # 1. Clean up the "stuttering" markers and markdown wraps
-            # Remove all leading occurrences of ```tool
-            json_content = raw_text
-            while json_content.startswith("```tool"):
-                json_content = json_content[len("```tool"):].lstrip()
-            
-            # Remove leading ``` if it's just a standard code block
-            if json_content.startswith("```"):
-                json_content = json_content[3:].lstrip()
+            action_match = re.search(r"Action:\s*(.*?)\n", raw_text)
+            input_match = re.search(r"Action Input:\s*(.*?)(?:\n\n|\Z)", raw_text, re.DOTALL)
+            if action_match and input_match:
+                tool_name = action_match.group(1).strip()
+                args_str = input_match.group(1).strip()
+                try:
+                    args = json.loads(args_str)
+                except json.JSONDecodeError:
+                    args = {"input": args_str}
                 
-            # Remove trailing ```
-            if json_content.endswith("```"):
-                json_content = json_content[:-3].rstrip()
-
-            # 2. Parse the JSON
-            data = json.loads(json_content)
-            
-            # The MaaS JSON format usually uses "command" and "parameters"
-            tool_name = data.get("command")
-            args = data.get("parameters", {})
-
-            if tool_name:
-                return _build_openai_tool_call(tool_name, args)
-        except (json.JSONDecodeError, AttributeError):
-            # If JSON parsing fails, we fall through to the legacy line-by-line parser
+                end_pos = input_match.end()
+                return _build_openai_tool_call(tool_name, args), raw_text[end_pos:]
+        except Exception:
             pass
 
-# --- Strategy 2: Line-by-Line Parsing (Handles Format 1) ---
+    # --- Strategy 1: XML-like format (<tool_code> or <tool_call>) ---
+    if any(m in raw_text for m in ["<tool_code>", "<tool_call>", "<function_name>"]):
+        # First, try the specific <function_name>/<parameters> format
+        try:
+            name_match = re.search(r"<function_name>\s*(.*?)\s*</function_name>", raw_text)
+            params_match = re.search(r"<parameters>\s*(.*?)\s*</parameters>", raw_text, re.DOTALL)
+            
+            if name_match and params_match:
+                tool_name = name_match.group(1).strip()
+                args_str = params_match.group(1).strip()
+                try:
+                    args = json.loads(args_str)
+                    # Find where the tool call ends to return remaining text
+                    end_pos = raw_text.find("</parameters>") + len("</parameters>")
+                    # If there's a closing </tool_call> or </tool_code>, skip that too
+                    for tag in ["tool_call", "tool_code"]:
+                        end_tag = f"</{tag}>"
+                        if end_tag in raw_text[end_pos:]:
+                            end_pos += raw_text[end_pos:].find(end_tag) + len(end_tag)
+                    
+                    return _build_openai_tool_call(tool_name, args), raw_text[end_pos:]
+                except json.JSONDecodeError:
+                    pass
+        except Exception:
+            pass
+
+        # Second, try JSON inside <tool_call> or <tool_code> tags
+        for tag in ["tool_call", "tool_code"]:
+            start_tag = f"<{tag}>"
+            end_tag = f"</{tag}>"
+            if start_tag in raw_text and end_tag in raw_text:
+                start_idx = raw_text.find(start_tag) + len(start_tag)
+                end_idx = raw_text.find(end_tag)
+                json_str = raw_text[start_idx:end_idx].strip()
+                try:
+                    data = json.loads(json_str)
+                    tool_name = data.get("command") or data.get("name")
+                    args = data.get("parameters") or data.get("arguments") or {}
+                    if tool_name:
+                        return _build_openai_tool_call(tool_name, args), raw_text[end_idx + len(end_tag):]
+                except json.JSONDecodeError:
+                    pass
+
+    # --- Strategy 1: Try to extract JSON (Handles Format 2 & 3) ---
+    if any(m in raw_text for m in ["```tool"]) or raw_text.strip().startswith("{"):
+        try:
+            json_content = raw_text
+            # Remove leading markers
+            while json_content.startswith("```tool"):
+                json_content = json_content[len("```tool"):].lstrip()
+            if json_content.startswith("```"):
+                json_content = json_content[3:].lstrip()
+            
+            # Find the end of the JSON block
+            if json_content.endswith("```"):
+                json_content = json_content[:-3].rstrip()
+            
+            # We need to find where the JSON actually ends if there's trailing text
+            # A simple way is to try and parse it, and if it fails, try to find the last '}'
+            try:
+                data = json.loads(json_content)
+                # If it parsed, we need to know how much of the original raw_text was used
+                # This is tricky because of the stripping. 
+                # For simplicity, if it's a ```tool block, we assume it ends at the next ```
+                if "```tool" in raw_text:
+                    end_pos = raw_text.find("```", raw_text.find("```tool") + 7)
+                    if end_pos != -1:
+                        end_pos += 3
+                        return _build_openai_tool_call(data.get("command") or data.get("name"), data.get("parameters") or data.get("arguments") or {}), raw_text[end_pos:]
+                
+                # If it just started with '{', we find the matching '}'
+                if raw_text.strip().startswith("{"):
+                    # Very basic brace matching
+                    count = 0
+                    for i, char in enumerate(raw_text):
+                        if char == '{': count += 1
+                        elif char == '}': count -= 1
+                        if count == 0 and i > 0:
+                            return _build_openai_tool_call(data.get("command") or data.get("name"), data.get("parameters") or data.get("arguments") or {}), raw_text[i+1:]
+                
+                return _build_openai_tool_call(data.get("command") or data.get("name"), data.get("parameters") or data.get("arguments") or {}), ""
+            except json.JSONDecodeError:
+                pass
+        except Exception:
+            pass
+
+    # --- Strategy 2: Line-by-Line Parsing (Handles Format 1) ---
     tool_name = ""
     args: dict[str, Any] = {}
     current_arg_key: str | None = None
     value_lines: list[str] = []
+    last_line_end = 0
 
-    for line in raw_text.splitlines():
+    lines = raw_text.splitlines(keepends=True)
+    for line in lines:
         stripped = line.strip()
         if stripped.startswith("TOOL_NAME:"):
             tool_name = stripped.removeprefix("TOOL_NAME:").strip()
         elif stripped.startswith("BEGIN_ARG:"):
-            if current_arg_key is not None:
-                return None
+            if current_arg_key is not None: break
             current_arg_key = stripped.removeprefix("BEGIN_ARG:").strip()
-            if not current_arg_key:
-                return None
+            if not current_arg_key: break
             value_lines = []
         elif stripped == "END_ARG":
-            if current_arg_key is None:
-                return None
+            if current_arg_key is None: break
             raw_value = "\n".join(value_lines).strip()
             try:
                 args[current_arg_key] = json.loads(raw_value)
             except json.JSONDecodeError:
                 args[current_arg_key] = raw_value.strip('"')
             current_arg_key = None
+            # We found a complete tool call if we have a name and args
+            if tool_name and args:
+                # Calculate where this ended
+                # This is approximate since we splitlines
+                # We'll just return the rest of the text from the current line
+                # But we need to know the index.
+                pass
         elif current_arg_key is not None:
             value_lines.append(line.strip())
+        
+        last_line_end += len(line)
 
     if tool_name and not current_arg_key and args:
-        return _build_openai_tool_call(tool_name, args)
+        # For Strategy 2, we'll just return the remaining text as empty for now 
+        # or try to calculate it.
+        return _build_openai_tool_call(tool_name, args), raw_text[last_line_end:]
 
-    return None
+    # --- Strategy 3: tool_name{json_args} ---
+    # This matches: tool_name{...} or tool\ntool_name{...}
+    match = re.match(r'^(?:\s*tool\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*(\{)', raw_text, re.IGNORECASE)
+    if match:
+        tool_name = match.group(1)
+        brace_start = match.start(2)
+        count = 0
+        for i in range(brace_start, len(raw_text)):
+            if raw_text[i] == '{':
+                count += 1
+            elif raw_text[i] == '}':
+                count -= 1
+                if count == 0:
+                    json_str = raw_text[brace_start : i+1]
+                    try:
+                        # Try standard JSON first
+                        args = json.loads(json_str)
+                        return _build_openai_tool_call(tool_name, args), raw_text[i+1:]
+                    except json.JSONDecodeError:
+                        # Fallback: Try to parse pseudo-JSON (unquoted keys)
+                        try:
+                            # Very basic pseudo-JSON parser: split by comma, then by colon
+                            # This is fragile but handles simple cases like {key:value, key2:value2}
+                            inner = json_str[1:-1].strip()
+                            parsed_args = {}
+                            # This regex finds key:value pairs where value can be a string, bool, or number
+                            kv_pairs = re.findall(r'([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|true|false|null|[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?|[^{},]+)', inner)
+                            for k, v in kv_pairs:
+                                # Clean up value
+                                v = v.strip()
+                                if v.startswith('"') and v.endswith('"'): v = v[1:-1]
+                                elif v.startswith("'") and v.endswith("'"): v = v[1:-1]
+                                elif v == 'true': v = True
+                                elif v == 'false': v = False
+                                elif v == 'null': v = None
+                                parsed_args[k] = v
+                            
+                            if parsed_args:
+                                return _build_openai_tool_call(tool_name, parsed_args), raw_text[i+1:]
+                        except Exception:
+                            pass
+                    break
+    
+    print(f"DEBUG: text_tool_translate failed")
+    return None, raw_text
 
 def _build_openai_tool_call(name: str, args: dict) -> str:
     """Helper to wrap a tool name and args into the OpenAI SSE format."""

@@ -16,6 +16,56 @@ def message_content_to_text(content: Any) -> str:
         return content
     return str(content)
 
+def detect_repetition(messages: list[dict[str, str]], threshold: float = 0.7) -> tuple[bool, str | None]:
+    """
+    Circuit Breaker: Detects if the assistant is repeating itself.
+    Checks for both turn-level repetition and internal message looping.
+    Returns (is_repeating, reason).
+    """
+    assistant_msgs = [m["content"] for m in messages if m["role"] == "assistant"]
+    if not assistant_msgs:
+        return False, None
+    
+    last_msg = assistant_msgs[-1].lower()
+
+    # 1. Internal Repetition Detection (Intra-message loop)
+    
+    # A. Character-level repetition (e.g., "thoughtthoughtthought" or "aaaaaaaa")
+    import re
+    match = re.search(r'(.{2,})\1{4,}', last_msg)
+    if match and match.group(1).strip():
+        return True, f"Character-level repetition detected: '{match.group(1)}' repeats"
+
+    # B. Word-level repetition (n-grams)
+    words = last_msg.split()
+    if len(words) > 10:
+        n = 5  # Sequence length to track
+        sequences = []
+        for i in range(len(words) - n + 1):
+            sequences.append(" ".join(words[i:i+n]))
+        
+        for seq in set(sequences):
+            if sequences.count(seq) >= 3:
+                return True, f"Word-level repetition detected: sequence '{seq}' repeats {sequences.count(seq)} times"
+
+    # 2. Turn-level Repetition Detection (Inter-message loop)
+    if len(assistant_msgs) < 2:
+        return False, None
+    
+    m1 = last_msg
+    m2 = assistant_msgs[-2].lower()
+    
+    set1 = set(m1.split())
+    set2 = set(m2.split())
+    intersection = len(set1.intersection(set2))
+    union = len(set1.union(set2))
+    
+    similarity = intersection / union if union > 0 else 0
+    if similarity > threshold:
+        return True, f"Turn-level similarity too high: {similarity:.2f} (threshold: {threshold})"
+    
+    return False, None
+
 @dataclass
 class ContextBuildResult:
     messages: list[dict[str, str]]
@@ -50,7 +100,7 @@ class ContextBuilder:
     def estimate_tokens(self, text: str) -> int:
         if not text:
             return 0
-        raw = len(text) / max(self.config.token_char_ratio, 1.0)
+        raw = len(text) / max(self.config.token_char_ratio, 3.0)
         return int(raw * self.config.token_safety_multiplier) + 1
 
     def _message_tokens(self, message: dict[str, str]) -> int:
@@ -76,116 +126,50 @@ class ContextBuilder:
         discarded: list[str] = []
         breakdown: dict[str, int] = {}
         used = 0
+        result = []
 
-        # Separate buckets to maintain priority and eventual order
-        system_bucket: list[dict[str, str]] = []
-        incoming_bucket: list[dict[str, str]] = []
-        file_bucket: list[dict[str, str]] = []
-        history_bucket: list[dict[str, str]] = []
-
-        def add(bucket: list[dict[str, str]], label: str, role: str, content: str, required: bool = False) -> bool:
-            nonlocal used
-            msg = {"role": role, "content": content}
-            cost = self._message_tokens(msg)
-            
-            if not required and used + cost > budget:
-                discarded.append(label)
-                return False
-            
-            # if required and used + cost > budget:
-            #     # Compress the context instead of raising an error
-            #     compressed_content = self.compress_context(content)
-            #     msg = {"role": role, "content": compressed_content}
-            #     cost = self._message_tokens(msg)
-            #     if used + cost <= budget:
-            #         bucket.append(msg)
-            #         used += cost
-            #         breakdown[label] = breakdown.get(label, 0) + cost
-            #         return True
-            #     else:
-            #         discarded.append(label)
-            #         return False
-            
-            if not required or used + cost > budget:
-                discarded.append(label)
-                return False
-            
-            bucket.append(msg)
+        # Transparently pass through all incoming messages (System, User, Assistant)
+        for msg in incoming_messages:
+            content = message_content_to_text(msg.content)
+            msg_dict = {"role": msg.role, "content": content}
+            cost = self._message_tokens(msg_dict)
+            result.append(msg_dict)
             used += cost
-            breakdown[label] = breakdown.get(label, 0) + cost
-            return True
+            breakdown[msg.role] = breakdown.get(msg.role, 0) + cost
 
-        # 1. System Prompt (Highest Priority)
-        system_text = (
-            "You are a software engineering assistant.\n"
-            "Always try best to use OpenAI JSON tool call format.\n"
-            "CRITICAL FORMATTING RULE: When calling edit_existing_file or "
-            "create_new_file, you MUST provide the raw code only. "
-            "NEVER wrap the content in Markdown code blocks (e.g., no ```python ... ```). "
-            "NEVER include language identifiers or introductory text (e.g., \"Here is the code\") "
-            "inside the tool parameters. The tool input must be exactly what should appear in the file."
-            "When information is missing, call tools to read file to get detail needed.\n\n"
-            f"{(memory or HierarchicalMemory(project.memory_summary, '')).render()}"
-        )
-        add(system_bucket, "system", "system", system_text, required=True)
+        # 5. Explicit Files (Commented out for transparency/future RAG)
+        # file_context_parts: list[str] = []
+        # for rel in context_files:
+        #     try:
+        #         text, truncated = self.workspace.read_text(rel)
+        #         marker = " truncated" if truncated else ""
+        #         file_context_parts.append(f"--- FILE: {rel}{marker} ---\n{text}")
+        #     except WorkspaceError as exc:
+        #         discarded.append(f"file:{rel}:{exc}")
+        # 
+        # if file_context_parts:
+        #     file_msg = {"role": "system", "content": "\n\n".join(file_context_parts)}
+        #     cost = self._message_tokens(file_msg)
+        #     if used + cost <= budget:
+        #         result.append(file_msg)
+        #         used += cost
+        #         breakdown["explicit_files"] = cost
+        #     else:
+        #         discarded.append("explicit_files")
 
-        # 2. Incoming Messages (High Priority - Current Turn)
-        incoming = [
-            {"role": msg.role, "content": message_content_to_text(msg.content)}
-            for msg in incoming_messages
-            if msg.role in {"system", "user", "assistant", "tool"}
-        ]
-        
-        # Identify the last user message to ensure it's required
-        latest_user_index = None
-        for i in range(len(incoming) - 1, -1, -1):
-            if incoming[i]["role"] == "user":
-                latest_user_index = i
-                break
+        # SHould manage budget but comment out for a while 
+        # Debug check  
+        if used > budget:
+            print(f"Message {used} is beyond budget {budget}")
+            # discarded.append("budget_exceeded")
 
-        for idx, msg in enumerate(incoming):
-            # All incoming messages are treated as required to avoid losing the current turn's context
-            is_required = (latest_user_index is not None and idx == latest_user_index) or True 
-            add(incoming_bucket, "incoming", msg["role"], msg["content"], required=is_required)
-
-        # Fallback if no user message was provided
-        if not any(m["role"] == "user" for m in incoming):
-            add(incoming_bucket, "incoming", "user", "", required=True)
-
-        # 3. Explicit Files (Medium Priority)
-        file_context_parts: list[str] = []
-        for rel in context_files:
-            try:
-                text, truncated = self.workspace.read_text(rel)
-                marker = " truncated" if truncated else ""
-                file_context_parts.append(f"--- FILE: {rel}{marker} ---\n{text}")
-            except WorkspaceError as exc:
-                discarded.append(f"file:{rel}:{exc}")
-        
-        if file_context_parts:
-            add(file_bucket, "explicit_files", "system", "\n\n".join(file_context_parts))
-
-        # 4. Recent History (Lowest Priority - fills remaining budget)
-        history_candidates = [
-            {"role": msg.role, "content": msg.content}
-            for msg in stored_messages
-            if msg.role in {"user", "assistant", "system", "tool"}
-        ]
-        
-        # Add history from newest to oldest
-        for msg in reversed(history_candidates):
-            if not add(history_bucket, "recent_history", msg["role"], msg["content"]):
-                break
-        
-        # Assemble in chronological order: System -> History (oldest first) -> Files -> Incoming
-        result = system_bucket + list(reversed(history_bucket)) + file_bucket + incoming_bucket
-        
-        # Final token recalculation for the combined result
+        # Final token recalculation
         final_used = sum(self._message_tokens(msg) for msg in result)
+        # print(f"INFO: Incoming message TOKENS {final_used} token")
 
         return ContextBuildResult(
             messages=result,
-            estimated_tokens=final_used,
+            estimated_tokens=used,
             discarded=discarded,
             token_breakdown=breakdown,
         )
