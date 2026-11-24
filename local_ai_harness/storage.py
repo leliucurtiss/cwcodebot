@@ -175,3 +175,9 @@ class Storage:
                 (conversation_id, limit),
             ).fetchall()
             return [StoredMessage(**dict(row)) for row in reversed(rows)]
+
+    def delete_conversation(self, conversation_id: str) -> None:
+        with self.session() as conn:
+            conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
+            conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+
