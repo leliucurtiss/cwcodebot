@@ -18,8 +18,10 @@ async def prepare_chat_context(
     Returns (session, payload_messages, original_messages).
     """
     session = session_manager.resolve(project_id, conversation_id)
-    memory = memory_manager.load(session.project, session.conversation)
-    stored = storage.list_messages(session.conversation.id)
+    # memory = memory_manager.load(session.project, session.conversation)
+    memory = []
+    # stored = storage.list_messages(session.conversation.id)
+    stored = []
     
     try:
         built = context_builder.build(
@@ -65,4 +67,4 @@ def print_messages_length(messages, label):
         total_char_size += message_size
 
     # Print Total requests total character size
-    # print(f"INFO: Total {label}s: {len(messages)} with {total_char_size} chars")
+    print(f"INFO: Total {label}s: {len(messages)} with {total_char_size} chars")

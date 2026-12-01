@@ -237,14 +237,25 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
                     if not value:
                         return True
                     lower = value.lower()
-                    return (
-                        any(marker.startswith(lower) or lower.startswith(marker) for marker in
-                            ("tool_name:", "```tool", "```json", "<tool_call", "<tool_code",
-                             "<function_name", "action:", "tool"))
-                        or lower.startswith("{")
-                        or lower.startswith("[")
-                        # or re.fullmatch(r"[A-Za-z_][\w.-]*(?:\s+)?(?:\{[^}]*)?", value) is not None
-                    )
+                    
+                    # 1. Check for explicit markers (Keep these as they are very reliable)
+                    if any(marker.startswith(lower) or lower.startswith(marker) for marker in
+                           ("tool_name:", "```tool", "```json", "<tool_call", "<tool_code",
+                            "<function_name", "action:")):
+                        return True
+                    
+                    # 2. Check for JSON start
+                    # too wide, many code string has {}
+                    # if lower.startswith("{") or lower.startswith("["):
+                    #     return True
+                        
+                    # 3. The "Function Call" trigger: identifier followed by '('
+                    # This matches "my_tool(" but NOT "analysis"
+                    # This is too WIDE,disable for now
+                    # if re.search(r"[A-Za-z_][\w.-]*\(", value):
+                    #     return True
+                        
+                    return False
 
                 async def flush_pending() -> Any:
                     nonlocal pending_content, pending_reasoning, translated_tool
@@ -302,11 +313,11 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
                                             yield _content_sse(pending_content)
                                             pending_content = ""
                                         break
-                                    if pending_content.lstrip().lower().startswith("tool"):
-                                        print(
-                                            "WARNING: Potential fragmented tool call detected: "
-                                            f"{pending_content[:200]}"
-                                        )
+                                    # if pending_content.lstrip().lower().startswith("tool"):
+                                    #     print(
+                                    #         "WARNING: Potential fragmented tool call detected: "
+                                    #         f"{pending_content[:200]}"
+                                    #     )
                                     translated_tool = True
                                     yield f"data: {translated}\n\n".encode()
                                     pending_content = remaining
