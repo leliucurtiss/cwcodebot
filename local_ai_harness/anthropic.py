@@ -5,7 +5,6 @@ import uuid
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any
-
 from .models import (
     ConversationCreateRequest,
     ConversationMemoryUpdate,
@@ -152,7 +151,31 @@ async def messages(
     session_manager = request.app.state.session_manager
     memory_manager = request.app.state.memory_manager
     context_builder = request.app.state.context_builder
-      
+
+    # --- CLAUDE CLI DIAGNOSTIC LOGGING START ---
+    # Convert Pydantic model to dict to see exactly what was sent
+    raw_payload = req.model_dump()
+    param_details = []
+    total_param_size = 0
+    
+    for k, v in raw_payload.items():
+        # We skip 'messages' to avoid flooding the log with the chat history
+        if k == 'messages':
+            continue
+            
+        val_str = str(v)
+        val_len = len(val_str)
+        total_param_size += val_len
+        
+        snippet = val_str[:100].replace('\n', ' ') + ('...' if val_len > 100 else '')
+        param_details.append(f"  - {k}: {val_len} chars ({snippet})")
+    
+    breakdown_log = "Claude CLI Param Breakdown:\n" + "\n".join(param_details)
+    total_payload_size = len(json.dumps(raw_payload))
+    
+    logger.info(f"{breakdown_log}\nTotal Param Size: {total_param_size} chars\nTotal Payload Size: {total_payload_size} chars")
+    # --- CLAUDE CLI DIAGNOSTIC LOGGING END ---
+
     # 1. Translate Anthropic request to internal OpenAI messages.
     logger.debug(f"This is message from Claude {req.messages}")
     internal_messages = [
@@ -252,13 +275,12 @@ async def messages(
                         if isinstance(delta.get("reasoning_content"), str):
                             rc = delta["reasoning_content"]
                             reasoning_buffer += rc
+                            # print(f"{rc}",end="",flush=True) # Harness debug
                             
                             if not reasoning_started:
                                 # 1. Tell the client: "I am starting to think now"
                                 yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': block_index, 'content_block': {'type': 'thinking', 'thinking': ''}})}\n\n".encode()
                                 reasoning_started = True
-                            
-                            print(f"{rc}",end="",flush=True) # Harness debug
                             # 2. Stream the thinking tokens one by one
                             yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_index, 'delta': {'type': 'thinking_delta', 'thinking': rc}})}\n\n".encode()
                         if isinstance(delta.get("content"), str):
