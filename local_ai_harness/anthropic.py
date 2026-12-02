@@ -223,6 +223,7 @@ async def messages(
 
     if req.stream:
         async def anthropic_stream() -> Any:
+            block_index = 0
             msg_id = f"msg_{uuid.uuid4().hex[:12]}"
             decoder = OpenAISSEDecoder()
             reasoning_buffer = ""
@@ -254,12 +255,12 @@ async def messages(
                             
                             if not reasoning_started:
                                 # 1. Tell the client: "I am starting to think now"
-                                yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'reasoning', 'reasoning': ''}})}\n\n".encode()
+                                yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': block_index, 'content_block': {'type': 'thinking', 'thinking': ''}})}\n\n".encode()
                                 reasoning_started = True
                             
                             print(f"{rc}",end="",flush=True) # Harness debug
                             # 2. Stream the thinking tokens one by one
-                            yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'reasoning_delta', 'reasoning': rc}})}\n\n".encode()
+                            yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_index, 'delta': {'type': 'thinking_delta', 'thinking': rc}})}\n\n".encode()
                         if isinstance(delta.get("content"), str):
                             content_buffer += delta["content"]
                             # print(f"{delta["content"]}",end="",flush=True) # Harness debug
@@ -288,7 +289,9 @@ async def messages(
             
             # After the 'async for chunk' loop ends
             if reasoning_started:
-                yield anthropic_stop_block(0) # Close the reasoning block
+                yield anthropic_stop_block(block_index) 
+                # Close the reasoning block, move to next slot
+                block_index += 1
 
             tools: list[dict[str, Any]] = []
             cleaned_text = content_buffer
@@ -311,7 +314,6 @@ async def messages(
             else:
                 tools, cleaned_text = translate_text_to_anthropic_tools(content_buffer)
 
-            block_index = 0
             if cleaned_text:
                 yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': block_index, 'content_block': {'type': 'text', 'text': ''}})}\n\n".encode()
                 yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_index, 'delta': {'type': 'text_delta', 'text': cleaned_text}})}\n\n".encode()

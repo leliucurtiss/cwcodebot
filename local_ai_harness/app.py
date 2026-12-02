@@ -4,7 +4,7 @@ import json
 import uuid
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncGenerator
 
 from fastapi import FastAPI, Header, HTTPException, Response, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -198,6 +198,8 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
     ) -> Any:
         # # Print the messages and their length
         print_messages_length(req.messages,"request")
+        if(req.context_files):
+            print(f"INFO: Context files requested by IDE: {req.context_files}")
 
         session, built_messages, _ = await prepare_chat_context(
             session_manager, memory_manager, storage, context_builder, logger,
@@ -212,20 +214,28 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
       
         if req.stream:
             # --- DIAGNOSTIC LOGGING START ---
-            # print(f"Model: {payload['model']}")
-            params = {k: v for k, v in payload.items() if k != 'messages' and k != 'model'}
-            paramSize = sum(len(str(v)) for v in params.values())
-            print(f"INFO: Param total:{paramSize} chars")
-            # print(f" ___ TRACE: IDE Param total:{params}")
-
+            param_details = []
+            total_param_size = 0
+            
+            for k, v in payload.items():
+                if k in ('messages', 'model'):
+                    continue
+                
+                val_str = str(v)
+                val_len = len(val_str)
+                total_param_size += val_len
+                
+                # Create a snippet for the log (first 100 chars)
+                snippet = val_str[:100].replace('\n', ' ') + ('...' if val_len > 100 else '')
+                param_details.append(f"  - {k}: {val_len} chars ({snippet})")
+            
+            breakdown_log = "Param Breakdown:\n" + "\n".join(param_details)
             total_payload_size = len(json.dumps(payload))
-            print(f"INFO:   Total payload size: {total_payload_size} characters")
-
-            # print(f"      SYS: {str(payload['messages'])[4800:4880]}")
-            # This prints hyperparameters like temperature, top_p, etc.
-            # print("="*80 + "\n")
+            
+            logger.info(f"{breakdown_log}\nTotal Param Size: {total_param_size} chars\nTotal Payload Size: {total_payload_size} chars")
             # --- DIAGNOSTIC LOGGING END ---
-            async def stream() -> Any:
+
+            async def stream() -> AsyncGenerator[bytes, None]:
                 pending_content = ""
                 pending_reasoning = ""
                 saw_native_tool = False
@@ -257,7 +267,7 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
                         
                     return False
 
-                async def flush_pending() -> Any:
+                async def flush_pending() -> AsyncGenerator[bytes, None]:
                     nonlocal pending_content, pending_reasoning, translated_tool
                     for reasoning in (True, False):
                         pending = pending_reasoning if reasoning else pending_content
@@ -267,13 +277,11 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
                             translated, remaining = _translate_tool_call(pending)
                             if translated is None:
                                 if maybe_tool_text(pending):
-                                    logger.warning("Potential fragmented tool call detected: %s", pending[:200])
-                                    print(f"WARNING: Potential fragmented after maybe_tool_text: {pending}")
+                                    logger.warning("Potential fragmented tool without translation: %s", pending)
                                 yield _reason_sse(pending) if reasoning else _content_sse(pending)
                                 break
                             if pending.lstrip().lower().startswith("tool"):
-                                logger.warning("Potential fragmented tool call translated: %s", pending[:200])
-                                print(f"WARNING: Potential fragmented tool with \"tool\": {pending}")
+                                logger.warning("Potential fragmented tool call translated: %s %s", pending, translated)
                             translated_tool = True
                             yield f"data: {translated}\n\n".encode()
                             pending = remaining
@@ -313,11 +321,7 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
                                             yield _content_sse(pending_content)
                                             pending_content = ""
                                         break
-                                    # if pending_content.lstrip().lower().startswith("tool"):
-                                    #     print(
-                                    #         "WARNING: Potential fragmented tool call detected: "
-                                    #         f"{pending_content[:200]}"
-                                    #     )
+
                                     translated_tool = True
                                     yield f"data: {translated}\n\n".encode()
                                     pending_content = remaining

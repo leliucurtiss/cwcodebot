@@ -146,42 +146,42 @@ class ContextBuilder:
             incoming_messages_dicts.append(msg_dict)
         incoming_cost = sum(self._message_tokens(message) for message in incoming_messages_dicts)
 
-        recent_history: list[dict[str, Any]] = []
-        dropped_history = 0
-        remaining = max(budget - incoming_cost, 0)
-        for stored_message in reversed(stored_messages):
-            history_message = {
-                "role": stored_message.role,
-                "content": stored_message.content,
-            }
-            cost = self._message_tokens(history_message)
-            if cost <= remaining:
-                recent_history.append(history_message)
-                remaining -= cost
-                breakdown["recent_history"] = breakdown.get("recent_history", 0) + cost
-            else:
-                dropped_history += 1
-        if dropped_history:
-            discarded.append("recent_history")
-        result.extend(reversed(recent_history))
+        # recent_history: list[dict[str, Any]] = []
+        # dropped_history = 0
+        # remaining = max(budget - incoming_cost, 0)
+        # for stored_message in reversed(stored_messages):
+        #     history_message = {
+        #         "role": stored_message.role,
+        #         "content": stored_message.content,
+        #     }
+        #     cost = self._message_tokens(history_message)
+        #     if cost <= remaining:
+        #         recent_history.append(history_message)
+        #         remaining -= cost
+        #         breakdown["recent_history"] = breakdown.get("recent_history", 0) + cost
+        #     else:
+        #         dropped_history += 1
+        # if dropped_history:
+        #     discarded.append("recent_history")
+        # result.extend(reversed(recent_history))
 
-        file_context_parts: list[str] = []
-        for rel in context_files:
-            try:
-                text, truncated = self.workspace.read_text(rel)
-                marker = " (truncated)" if truncated else ""
-                file_context_parts.append(f"--- FILE: {rel}{marker} ---\n{text}")
-            except WorkspaceError as exc:
-                discarded.append(f"file:{rel}:{exc}")
-        if file_context_parts:
-            file_message = {"role": "system", "content": "\n\n".join(file_context_parts)}
-            file_cost = self._message_tokens(file_message)
-            if file_cost <= remaining:
-                result.append(file_message)
-                remaining -= file_cost
-                breakdown["explicit_files"] = file_cost
-            else:
-                discarded.append("explicit_files")
+        # file_context_parts: list[str] = []
+        # for rel in context_files:
+        #     try:
+        #         text, truncated = self.workspace.read_text(rel)
+        #         marker = " (truncated)" if truncated else ""
+        #         file_context_parts.append(f"--- FILE: {rel}{marker} ---\n{text}")
+        #     except WorkspaceError as exc:
+        #         discarded.append(f"file:{rel}:{exc}")
+        # if file_context_parts:
+        #     file_message = {"role": "system", "content": "\n\n".join(file_context_parts)}
+        #     file_cost = self._message_tokens(file_message)
+        #     if file_cost <= remaining:
+        #         result.append(file_message)
+        #         remaining -= file_cost
+        #         breakdown["explicit_files"] = file_cost
+        #     else:
+        #         discarded.append("explicit_files")
 
         # Incoming messages carry the active protocol state and are never evicted.
         result.extend(incoming_messages_dicts)
@@ -191,8 +191,8 @@ class ContextBuilder:
             breakdown[role] = breakdown.get(role, 0) + cost
 
         # Final token recalculation
-        final_used = sum(self._message_tokens(msg) for msg in result)
-        used = final_used
+        used = sum(self._message_tokens(msg) for msg in result)
+        # print(f"INFO:   The build has {used} tokens, and about * 2.6 = {used *2.6} chars")
 
         return ContextBuildResult(
             messages=result,

@@ -140,5 +140,5 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         storage=StorageConfig(
             sqlite_path=Path(storage.get("sqlite_path", "./data/harness.db")).expanduser(),
         ),
-        log_level=data.get("log_level", "INFO"),
+        log_level="INFO",
     )

@@ -1,4 +1,5 @@
 from typing import Any, Tuple, List, Optional
+import json
 from .models import ChatMessage
 from .context import message_content_to_text, detect_repetition_details
 
@@ -55,16 +56,21 @@ async def prepare_chat_context(
 
 def print_messages_length(messages, label):
     total_char_size = 0
-    for i, message in enumerate(messages):
-        # Handle the case where content is a list or string
-        if isinstance(message.content, str):
-            message_size = len(message.content)
-        elif isinstance(message.content, list):
-            message_size = sum(len(str(item)) for item in message.content)
+    for message in messages:
+        # Include role length
+        role_size = len(str(message.role))
+        
+        # Handle content length accurately
+        content = message.content
+        if isinstance(content, str):
+            content_size = len(content)
+        elif content is None:
+            content_size = 0
         else:
-            message_size = 0
+            # Use json.dumps to account for JSON overhead (brackets, quotes, etc.)
+            content_size = len(json.dumps(content, ensure_ascii=False, default=str))
 
-        total_char_size += message_size
+        total_char_size += (role_size + content_size)
 
     # Print Total requests total character size
-    print(f"INFO: Total {label}s: {len(messages)} with {total_char_size} chars")
+    # print(f"INFO:   Total {label}s: {len(messages)} with {total_char_size} chars")
