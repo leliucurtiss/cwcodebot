@@ -252,7 +252,14 @@ async def messages(
             reasoning_buffer = ""
             content_buffer = ""
             reasoning_started = False
+            reasoning_closed = False
             native_tools: dict[int, dict[str, str]] = {}
+
+            def close_reasoning_block(idx: int) -> list[bytes]:
+                return [
+                    f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': idx, 'delta': {'type': 'signature_delta', 'signature': ''}})}\n\n".encode(),
+                    anthropic_stop_block(idx),
+                ]
 
             yield (
                 "event: message_start\n"
@@ -272,22 +279,37 @@ async def messages(
                             logger.error("Ignoring invalid OpenAI SSE event")
                             continue
                         delta = choice.get("delta", {})
-                        if isinstance(delta.get("reasoning_content"), str):
-                            rc = delta["reasoning_content"]
+                        rc = delta.get("reasoning_content")
+                        if not isinstance(rc, str):
+                            rc = delta.get("reasoning")
+                        if isinstance(rc, str) and rc:
                             reasoning_buffer += rc
                             # print(f"{rc}",end="",flush=True) # Harness debug
                             
-                            if not reasoning_started:
+                            if not reasoning_started or reasoning_closed:
                                 # 1. Tell the client: "I am starting to think now"
                                 yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': block_index, 'content_block': {'type': 'thinking', 'thinking': ''}})}\n\n".encode()
                                 reasoning_started = True
+                                reasoning_closed = False
                             # 2. Stream the thinking tokens one by one
                             yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_index, 'delta': {'type': 'thinking_delta', 'thinking': rc}})}\n\n".encode()
                         if isinstance(delta.get("content"), str):
+                            if delta["content"] and reasoning_started and not reasoning_closed:
+                                for ev in close_reasoning_block(block_index):
+                                    yield ev
+                                block_index += 1
+                                reasoning_closed = True
                             content_buffer += delta["content"]
                             # print(f"{delta["content"]}",end="",flush=True) # Harness debug
 
-                        for tool_call in delta.get("tool_calls") or []:
+                        tool_calls_delta = delta.get("tool_calls") or []
+                        if tool_calls_delta and reasoning_started and not reasoning_closed:
+                            for ev in close_reasoning_block(block_index):
+                                yield ev
+                            block_index += 1
+                            reasoning_closed = True
+
+                        for tool_call in tool_calls_delta:
                             index = int(tool_call.get("index", len(native_tools)))
                             active = native_tools.setdefault(index, {"id": "", "name": "", "arguments": ""})
                             if tool_call.get("id"):
@@ -310,10 +332,12 @@ async def messages(
                 return
             
             # After the 'async for chunk' loop ends
-            if reasoning_started:
-                yield anthropic_stop_block(block_index) 
+            if reasoning_started and not reasoning_closed:
+                for ev in close_reasoning_block(block_index):
+                    yield ev
                 # Close the reasoning block, move to next slot
                 block_index += 1
+                reasoning_closed = True
 
             tools: list[dict[str, Any]] = []
             cleaned_text = content_buffer

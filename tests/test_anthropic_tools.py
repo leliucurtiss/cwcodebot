@@ -226,3 +226,65 @@ def test_anthropic_claude_model_is_mapped_to_configured_maas_model(tmp_path: Pat
 
     assert response.status_code == 200
     assert gateway.payloads[0]["model"] == "gemma"
+
+
+class ReasoningStreamingGateway(CaptureGateway):
+    async def stream_chat_completion(self, payload: dict[str, Any]):
+        self.payloads.append(payload)
+        events = [
+            'data: {"choices":[{"delta":{"reasoning_content":"step 1 "}}]}\n\n',
+            'data: {"choices":[{"delta":{"reasoning":"step 2"}}]}\n\n',
+            'data: {"choices":[{"delta":{"content":"final answer"}}]}\n\n',
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+            "data: [DONE]\n\n",
+        ]
+        for ev in events:
+            yield ev.encode()
+
+
+def test_anthropic_stream_closes_thinking_block_before_text(tmp_path: Path) -> None:
+    gateway = ReasoningStreamingGateway()
+    app = create_app(config=make_config(tmp_path), gateway=gateway)  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/messages",
+            json={
+                "max_tokens": 128,
+                "stream": True,
+                "messages": [{"role": "user", "content": "think and answer"}],
+            },
+        )
+
+    assert response.status_code == 200
+    events = []
+    for block in response.text.split("\n\n"):
+        event_type = ""
+        data = None
+        for line in block.splitlines():
+            if line.startswith("event: "):
+                event_type = line[7:]
+            elif line.startswith("data: "):
+                data = json.loads(line[6:])
+        if data is not None:
+            events.append((event_type, data))
+
+    summary = [
+        (
+            ev,
+            data.get("index"),
+            data.get("content_block", {}).get("type") or data.get("delta", {}).get("type"),
+        )
+        for ev, data in events
+        if ev in {"content_block_start", "content_block_delta", "content_block_stop"}
+    ]
+    assert summary == [
+        ("content_block_start", 0, "thinking"),
+        ("content_block_delta", 0, "thinking_delta"),
+        ("content_block_delta", 0, "thinking_delta"),
+        ("content_block_delta", 0, "signature_delta"),
+        ("content_block_stop", 0, None),
+        ("content_block_start", 1, "text"),
+        ("content_block_delta", 1, "text_delta"),
+        ("content_block_stop", 1, None),
+    ]
+
