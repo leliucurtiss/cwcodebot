@@ -284,7 +284,7 @@ async def messages(
                             rc = delta.get("reasoning")
                         if isinstance(rc, str) and rc:
                             reasoning_buffer += rc
-                            # print(f"{rc}",end="",flush=True) # Harness debug
+                            print(f"{rc}",end="",flush=True) # Harness debug
                             
                             if not reasoning_started or reasoning_closed:
                                 # 1. Tell the client: "I am starting to think now"

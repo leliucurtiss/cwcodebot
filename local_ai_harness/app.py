@@ -236,64 +236,14 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
             # --- DIAGNOSTIC LOGGING END ---
 
             async def stream() -> AsyncGenerator[bytes, None]:
-                pending_content = ""
-                pending_reasoning = ""
                 saw_native_tool = False
-                translated_tool = False
                 decoder = OpenAISSEDecoder()
-
-                def maybe_tool_text(value: str) -> bool:
-                    value = value.lstrip()
-                    if not value:
-                        return True
-                    lower = value.lower()
-                    
-                    # 1. Check for explicit markers (Keep these as they are very reliable)
-                    if any(marker.startswith(lower) or lower.startswith(marker) for marker in
-                           ("tool_name:", "```tool", "```json", "<tool_call", "<tool_code",
-                            "<function_name", "action:")):
-                        return True
-                    
-                    # 2. Check for JSON start
-                    # too wide, many code string has {}
-                    # if lower.startswith("{") or lower.startswith("["):
-                    #     return True
-                        
-                    # 3. The "Function Call" trigger: identifier followed by '('
-                    # This matches "my_tool(" but NOT "analysis"
-                    # This is too WIDE,disable for now
-                    # if re.search(r"[A-Za-z_][\w.-]*\(", value):
-                    #     return True
-                        
-                    return False
-
-                async def flush_pending() -> AsyncGenerator[bytes, None]:
-                    nonlocal pending_content, pending_reasoning, translated_tool
-                    for reasoning in (True, False):
-                        pending = pending_reasoning if reasoning else pending_content
-                        if not pending:
-                            continue
-                        while pending:
-                            translated, remaining = _translate_tool_call(pending)
-                            if translated is None:
-                                if maybe_tool_text(pending):
-                                    logger.warning("Potential fragmented tool without translation: %s", pending)
-                                yield _reason_sse(pending) if reasoning else _content_sse(pending)
-                                break
-                            if pending.lstrip().lower().startswith("tool"):
-                                logger.warning("Potential fragmented tool call translated: %s %s", pending, translated)
-                            translated_tool = True
-                            yield f"data: {translated}\n\n".encode()
-                            pending = remaining
-                    pending_reasoning = ""
-                    pending_content = ""
 
                 async for chunk in maas.stream_chat_completion(payload):
                     for event in decoder.feed(chunk):
                         if event == "[DONE]":
-                            async for output in flush_pending():
-                                yield output
-                            finish_reason = "tool_calls" if saw_native_tool or translated_tool else "stop"
+                            # Determine finish reason based on native tool calls
+                            finish_reason = "tool_calls" if saw_native_tool else "stop"
                             yield f"data: {json.dumps({'choices': [{'finish_reason': finish_reason}]})}\n\n".encode()
                             yield b"data: [DONE]\n\n"
                             return
@@ -306,31 +256,18 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
                             delta = choice.get("delta", {})
                             reasoning = delta.get("reasoning_content")
                             if isinstance(reasoning, str) and reasoning:
-                                pending_reasoning += reasoning
+                                # logger.debug(f"{reasoning}",end="",flush=True)
+                                yield _reason_sse(reasoning)
+                            
+                            #  Immediate Native Tool Calls
                             tool_calls = delta.get("tool_calls")
                             if tool_calls:
                                 saw_native_tool = True
                                 yield _tool_calls_sse(tool_calls)
                             content = delta.get("content")
                             if isinstance(content, str) and content:
-                                pending_content += content
-                                while True:
-                                    translated, remaining = _translate_tool_call(pending_content)
-                                    if translated is None:
-                                        if not maybe_tool_text(pending_content):
-                                            yield _content_sse(pending_content)
-                                            pending_content = ""
-                                        break
+                                yield _content_sse(content)
 
-                                    translated_tool = True
-                                    yield f"data: {translated}\n\n".encode()
-                                    pending_content = remaining
-
-                async for output in flush_pending():
-                    yield output
-                yield f"data: {json.dumps({'choices': [{'finish_reason': 'tool_calls' if saw_native_tool or translated_tool else 'stop'}]})}\n\n".encode()
-                yield b"data: [DONE]\n\n"
-            
             return StreamingResponse(stream(), media_type="text/event-stream")
 
         response = await maas.chat_completion(payload)
