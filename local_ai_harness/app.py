@@ -202,7 +202,7 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
         # # Print the messages and their length
         print_messages_length(req.messages,"request")
         if(req.context_files):
-            print(f"INFO: Context files requested by IDE: {req.context_files}")
+            print(f" CW INFO: Context files requested by IDE: {req.context_files}")
 
         session, built_messages, _ = await prepare_chat_context(
             session_manager, memory_manager, storage, context_builder, logger,
@@ -235,54 +235,56 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
             # breakdown_log = "Param Breakdown:\n" + "\n".join(param_details)
             # logger.info(f"{breakdown_log}\nTotal Param Size: {total_param_size} chars\nTotal Payload Size: {total_payload_size} chars")
             total_payload_size = len(json.dumps(payload))
-            logger.info(f"Total Param {total_param_size} chars; Total Payload {total_payload_size} chars")
+            print(f"CW INFO: REQ-> OpenAI total Param {total_param_size:,} chars; Total Payload {total_payload_size:,} chars")
             # --- DIAGNOSTIC LOGGING END ---
 
             async def stream() -> AsyncGenerator[bytes, None]:
                 tracker = StatsTracker(payload['model'])
                 saw_native_tool = False
                 decoder = OpenAISSEDecoder()
+                final_usage = None
 
-                async for chunk in maas.stream_chat_completion(payload):
-                    for event in decoder.feed(chunk):
-                        if event == "[DONE]":
-                            # Determine finish reason based on native tool calls
-                            finish_reason = "tool_calls" if saw_native_tool else "stop"
-                            yield f"data: {json.dumps({'choices': [{'finish_reason': finish_reason}]})}\n\n".encode()
-                            yield b"data: [DONE]\n\n"
-                            return
-                        try:
-                            chunk_json = json.loads(event)
-                        except json.JSONDecodeError:
-                            continue
+                try:
+                    async for chunk in maas.stream_chat_completion(payload):
+                        for event in decoder.feed(chunk):
+                            if event == "[DONE]":
+                                # Determine finish reason based on native tool calls
+                                finish_reason = "tool_calls" if saw_native_tool else "stop"
+                                yield f"data: {json.dumps({'choices': [{'finish_reason': finish_reason}]})}\n\n".encode()
+                                yield b"data: [DONE]\n\n"
+                                return
+                            try:
+                                chunk_json = json.loads(event)
+                                if "usage" in chunk_json:
+                                    final_usage = chunk_json["usage"]
+                            except json.JSONDecodeError:
+                                continue
 
-                        for choice in chunk_json.get("choices", []):
-                            delta = choice.get("delta", {})
-                            reasoning = delta.get("reasoning_content")
-                            if isinstance(reasoning, str) and reasoning:
-                                # logger.debug(f"{reasoning}",end="",flush=True)
-                                tracker.update(reasoning)
-                                yield _reason_sse(reasoning)
-                            
-                            tool_calls = delta.get("tool_calls")
-                            if tool_calls:
-                                saw_native_tool = True
-                                tracker.update(tool_calls)
-                                yield _tool_calls_sse(tool_calls)
+                            for choice in chunk_json.get("choices", []):
+                                delta = choice.get("delta", {})
+                                reasoning = delta.get("reasoning_content")
+                                if isinstance(reasoning, str) and reasoning:
+                                    # logger.debug(f"{reasoning}",end="",flush=True)
+                                    tracker.update(reasoning)
+                                    yield _reason_sse(reasoning)
 
-                            content = delta.get("content")
-                            if isinstance(content, str) and content:
-                                tracker.update(content)
-                                yield _content_sse(content)
+                                tool_calls = delta.get("tool_calls")
+                                if tool_calls:
+                                    saw_native_tool = True
+                                    tracker.update(tool_calls)
+                                    yield _tool_calls_sse(tool_calls)
+
+                                content = delta.get("content")
+                                if isinstance(content, str) and content:
+                                    tracker.update(content)
+                                    yield _content_sse(content)
+                finally:
+                    tracker.finalize(final_usage)
 
             return StreamingResponse(stream(), media_type="text/event-stream")
 
-        # 1. Initialize
-        tracker = StatsTracker(payload['model'])
+        # 1. No stream response
         response = await maas.chat_completion(payload)
-
-        # 2. Finalize immediately using the response usage
-        tracker.finalize(response.get("usage"))
 
         logger.debug(f"Raw MAAS response: {json.dumps(response)}")
         assistant_message = response.get("choices", [{}])[0].get("message", {})

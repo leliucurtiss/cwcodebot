@@ -216,7 +216,7 @@ async def messages(
     # breakdown_log = "Claude CLI Param Breakdown:\n" + "\n".join(param_details)
     # logger.info(f"{breakdown_log}\nTotal Param Size: {total_param_size} chars\nTotal Payload Size: {total_payload_size} chars")
     total_payload_size = len(json.dumps(raw_payload))
-    logger.info(f"Total Param {total_param_size} chars; Total Payload {total_payload_size} chars")
+    print(f"CW INFO: REQ-> Claude total Param {total_param_size:,} chars; Total Payload {total_payload_size:,} chars")
     # --- CLAUDE CLI DIAGNOSTIC LOGGING END ---
 
     # 1. Translate Anthropic request to internal OpenAI messages.
@@ -252,10 +252,13 @@ async def messages(
     # 3. Build payload for MAAS (OpenAI format).
     payload = {
         "model": cfg.maas.default_model,
+        # "model": "Gemma4",
         "messages": built_messages,
         "max_tokens": req.max_tokens or cfg.context.model_context_max,
         "stream": req.stream,
     }
+    if req.stream:
+        payload["stream_options"] = {"include_usage": True}
     if req.temperature is not None:
         payload["temperature"] = req.temperature
     if req.top_p is not None:
@@ -290,6 +293,7 @@ async def messages(
     if req.stream:
         async def anthropic_stream() -> Any:
             tracker = StatsTracker(payload['model'])
+            final_usage = None
             block_index = 0
             msg_id = f"msg_{uuid.uuid4().hex[:12]}"
             decoder = OpenAISSEDecoder()
@@ -319,7 +323,10 @@ async def messages(
                         if event == "[DONE]":
                             continue
                         try:
-                            choice = json.loads(event).get("choices", [{}])[0]
+                            event_json = json.loads(event)
+                            if "usage" in event_json:
+                                final_usage = event_json["usage"]
+                            choice = event_json.get("choices", [{}])[0]
                         except (json.JSONDecodeError, IndexError):
                             logger.error("Ignoring invalid OpenAI SSE event")
                             continue
@@ -397,7 +404,7 @@ async def messages(
                 yield f"event: error\ndata: {json.dumps(error)}\n\n".encode()
                 return
             finally:
-                tracker.finalize()
+                tracker.finalize(final_usage)
 
             # After the 'async for chunk' loop ends
             if reasoning_started and not reasoning_closed:
@@ -452,9 +459,7 @@ async def messages(
             "Cache-Control": "no-cache"})
     
     # Non-streaming response
-    tracker = StatsTracker(payload['model'])
     response = await maas.chat_completion(payload)
-    tracker.finalize(response.get("usage"))
     # print(f"MAAS Response: {json.dumps(response, indent=2)}") # Harness debug
 
     message = response.get("choices", [{}])[0].get("message", {})

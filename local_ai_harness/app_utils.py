@@ -24,8 +24,9 @@ class StatsTracker:
             # print(f"🚀 [{self.model_name}] Live TPS: {tps:.2f} | Est. Tokens: {self.est_tokens}")
             self.last_print_time = now
 
-    def finalize(self, actual_usage: dict = None):
+    def finalize(self, actual_usage: dict | None, actual_model: str = None):
         """Call this at the end of the request."""
+        model_name = actual_model or self.model_name
         duration = time.perf_counter() - self.start_time
         
         # Use actual API usage if provided, otherwise fallback to estimate
@@ -33,10 +34,8 @@ class StatsTracker:
         c_tokens = actual_usage.get("completion_tokens", 0) if actual_usage else self.est_tokens
         tps = c_tokens / duration if duration > 0 else 0
         
-        print(f"\n--- Final Stats [{self.model_name}] ---")
-        print(f"Prompt: {p_tokens} | Completion: {c_tokens} | Total: {p_tokens + c_tokens}")
-        print(f"Duration: {duration:.2f}s | TPS: {tps:.2f}")
-        print("--------------------------------------\n")
+        print(f"CW INFO: RESP-> {model_name} Prompt: {p_tokens:,}; Completion: {c_tokens}; ",end="")
+        print(f"Total: {p_tokens + c_tokens:,}; Duration: {duration:.2f}s; TPS: {tps:.2f}")
 
 async def prepare_chat_context(
     session_manager: Any,
