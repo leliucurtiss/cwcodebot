@@ -2,6 +2,41 @@ from typing import Any, Tuple, List, Optional
 import json
 from .models import ChatMessage
 from .context import message_content_to_text, detect_repetition_details
+import time
+
+class StatsTracker:
+    def __init__(self, model_name: str):
+        self.model_name = model_name
+        self.start_time = time.perf_counter()
+        self.last_print_time = self.start_time
+        self.est_tokens = 0
+
+    def update(self, text: str):
+        """Call this whenever a chunk of text is received."""
+        if not text: return
+        # Rough estimate: 1 token ≈ 4 characters
+        self.est_tokens += len(text) // 4
+        
+        now = time.perf_counter()
+        if now - self.last_print_time >= 1.0:
+            elapsed = now - self.start_time
+            tps = self.est_tokens / elapsed if elapsed > 0 else 0
+            # print(f"🚀 [{self.model_name}] Live TPS: {tps:.2f} | Est. Tokens: {self.est_tokens}")
+            self.last_print_time = now
+
+    def finalize(self, actual_usage: dict = None):
+        """Call this at the end of the request."""
+        duration = time.perf_counter() - self.start_time
+        
+        # Use actual API usage if provided, otherwise fallback to estimate
+        p_tokens = actual_usage.get("prompt_tokens", 0) if actual_usage else 0
+        c_tokens = actual_usage.get("completion_tokens", 0) if actual_usage else self.est_tokens
+        tps = c_tokens / duration if duration > 0 else 0
+        
+        print(f"\n--- Final Stats [{self.model_name}] ---")
+        print(f"Prompt: {p_tokens} | Completion: {c_tokens} | Total: {p_tokens + c_tokens}")
+        print(f"Duration: {duration:.2f}s | TPS: {tps:.2f}")
+        print("--------------------------------------\n")
 
 async def prepare_chat_context(
     session_manager: Any,
@@ -74,3 +109,4 @@ def print_messages_length(messages, label):
 
     # Print Total requests total character size
     # print(f"INFO:   Total {label}s: {len(messages)} with {total_char_size} chars")
+

@@ -14,8 +14,11 @@ from .models import (
     MessagesRequest,
     ChatMessage,
 )
+from .app_utils import (
+    prepare_chat_context,
+    StatsTracker,
+)
 
-from .app_utils import prepare_chat_context
 from .gateway import MaasUpstreamError
 from .tools_helpers import (
     translate_openai_tool_to_anthropic,
@@ -131,6 +134,46 @@ async def api_hello_head():
         }
     )
 
+@anthropic_router.post("/v1/messages/count_tokens")
+@anthropic_router.post("/messages/count_tokens")
+@anthropic_router.post("/v1/v1/messages/count_tokens") # Matches the double-prefix in your logs
+async def count_tokens(
+    request: Request,
+    req: MessagesRequest,
+    x_harness_project_id: str | None = Header(default=None),
+    x_harness_conversation_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """
+    Returns the estimated token count for the given request without saving messages.
+    """
+    # 1. Setup managers from app state
+    session_manager = request.app.state.session_manager
+    context_builder = request.app.state.context_builder
+    
+    # 2. Translate Anthropic request to internal format
+    internal_messages = [
+        ChatMessage(**message)
+        for message in translate_anthropic_messages(req.messages)
+    ]
+
+    # 3. Resolve the session (Project/Conversation)
+    session = session_manager.resolve(x_harness_project_id, x_harness_conversation_id)
+    
+    # 4. Use the same logic as the main request to estimate tokens
+    # We pass empty lists for memory/stored to get the cost of the current request,
+    # or load them if you want the "Total Context" cost.
+    built = context_builder.build(
+        session.project,
+        memory=None, 
+        stored_messages=[], 
+        incoming_messages=internal_messages,
+        context_files=req.model_extra.get("context_files", []) if req.model_extra else []
+    )
+
+    return {
+        "input_tokens": built.estimated_tokens
+    }
+
 @anthropic_router.post("/v1/messages")
 @anthropic_router.post("/messages")
 @anthropic_router.post("/v1/v1/messages")
@@ -170,10 +213,10 @@ async def messages(
         snippet = val_str[:100].replace('\n', ' ') + ('...' if val_len > 100 else '')
         param_details.append(f"  - {k}: {val_len} chars ({snippet})")
     
-    breakdown_log = "Claude CLI Param Breakdown:\n" + "\n".join(param_details)
+    # breakdown_log = "Claude CLI Param Breakdown:\n" + "\n".join(param_details)
+    # logger.info(f"{breakdown_log}\nTotal Param Size: {total_param_size} chars\nTotal Payload Size: {total_payload_size} chars")
     total_payload_size = len(json.dumps(raw_payload))
-    
-    logger.info(f"{breakdown_log}\nTotal Param Size: {total_param_size} chars\nTotal Payload Size: {total_payload_size} chars")
+    logger.info(f"Total Param {total_param_size} chars; Total Payload {total_payload_size} chars")
     # --- CLAUDE CLI DIAGNOSTIC LOGGING END ---
 
     # 1. Translate Anthropic request to internal OpenAI messages.
@@ -246,6 +289,7 @@ async def messages(
 
     if req.stream:
         async def anthropic_stream() -> Any:
+            tracker = StatsTracker(payload['model'])
             block_index = 0
             msg_id = f"msg_{uuid.uuid4().hex[:12]}"
             decoder = OpenAISSEDecoder()
@@ -253,6 +297,7 @@ async def messages(
             content_buffer = ""
             reasoning_started = False
             reasoning_closed = False
+            text_started = False
             native_tools: dict[int, dict[str, str]] = {}
 
             def close_reasoning_block(idx: int) -> list[bytes]:
@@ -283,8 +328,9 @@ async def messages(
                         if not isinstance(rc, str):
                             rc = delta.get("reasoning")
                         if isinstance(rc, str) and rc:
+                            tracker.update(rc)
                             reasoning_buffer += rc
-                            print(f"{rc}",end="",flush=True) # Harness debug
+                            # print(f"{rc}",end="",flush=True) # Harness debug
                             
                             if not reasoning_started or reasoning_closed:
                                 # 1. Tell the client: "I am starting to think now"
@@ -294,13 +340,26 @@ async def messages(
                             # 2. Stream the thinking tokens one by one
                             yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_index, 'delta': {'type': 'thinking_delta', 'thinking': rc}})}\n\n".encode()
                         if isinstance(delta.get("content"), str):
-                            if delta["content"] and reasoning_started and not reasoning_closed:
+                            text = delta["content"]
+                            if text and reasoning_started and not reasoning_closed:
                                 for ev in close_reasoning_block(block_index):
                                     yield ev
                                 block_index += 1
                                 reasoning_closed = True
-                            content_buffer += delta["content"]
-                            # print(f"{delta["content"]}",end="",flush=True) # Harness debug
+                            
+                            if text:
+                                tracker.update(text)
+                                # print(f"{text}",end="",flush=True) # Harness debug
+                                # 1. Start the text block if this is the first piece of content
+                                if not text_started:
+                                    yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': block_index, 'content_block': {'type': 'text', 'text': ''}})}\n\n".encode()
+                                    text_started = True
+                                
+                                # 2. Stream the text delta immediately
+                                yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_index, 'delta': {'type': 'text_delta', 'text': text}})}\n\n".encode()
+                                
+                                # 3. Still keep the buffer for tool parsing later
+                                content_buffer += text
 
                         tool_calls_delta = delta.get("tool_calls") or []
                         if tool_calls_delta and reasoning_started and not reasoning_closed:
@@ -313,12 +372,19 @@ async def messages(
                             index = int(tool_call.get("index", len(native_tools)))
                             active = native_tools.setdefault(index, {"id": "", "name": "", "arguments": ""})
                             if tool_call.get("id"):
-                                active["id"] += str(tool_call["id"])
+                                tid = str(tool_call["id"])
+                                active["id"] += tid
+                                tracker.update(tid)
                             function = tool_call.get("function") or {}
                             if function.get("name"):
-                                active["name"] += str(function["name"])
+                                fname = str(function["name"])
+                                active["name"] += fname
+                                tracker.update(fname)
                             if function.get("arguments"):
-                                active["arguments"] += str(function["arguments"])
+                                fargs = str(function["arguments"])
+                                active["arguments"] += fargs
+                                tracker.update(fargs)
+
             except MaasUpstreamError as exc:
                 logger.error("MaaS streaming error HTTP %s: %s", exc.status_code, exc.detail)
                 error = {
@@ -330,7 +396,9 @@ async def messages(
                 }
                 yield f"event: error\ndata: {json.dumps(error)}\n\n".encode()
                 return
-            
+            finally:
+                tracker.finalize()
+
             # After the 'async for chunk' loop ends
             if reasoning_started and not reasoning_closed:
                 for ev in close_reasoning_block(block_index):
@@ -360,11 +428,10 @@ async def messages(
             else:
                 tools, cleaned_text = translate_text_to_anthropic_tools(content_buffer)
 
-            if cleaned_text:
-                yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': block_index, 'content_block': {'type': 'text', 'text': ''}})}\n\n".encode()
-                yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_index, 'delta': {'type': 'text_delta', 'text': cleaned_text}})}\n\n".encode()
+            if text_started:
                 yield anthropic_stop_block(block_index)
                 block_index += 1
+
             for tool in tools:
                 yield anthropic_start_tool_block(block_index, tool["id"], tool["name"])
                 yield anthropic_tool_delta(block_index, json.dumps(tool["input"], ensure_ascii=False))
@@ -376,7 +443,7 @@ async def messages(
                 f"data: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': 'tool_use' if tools else 'end_turn', 'stop_sequence': None}, 'usage': {'output_tokens': 0}})}\n\n"
             ).encode()
 
-            # print(f"FINAL FULL OUTPUT: {text_buffer}") #Harness debug
+            # print(f"FINAL FULL OUTPUT: {content_buffer}") #Harness debug
 
             yield b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 
@@ -385,8 +452,10 @@ async def messages(
             "Cache-Control": "no-cache"})
     
     # Non-streaming response
+    tracker = StatsTracker(payload['model'])
     response = await maas.chat_completion(payload)
-    print(f"MAAS Response: {json.dumps(response, indent=2)}") # Harness debug
+    tracker.finalize(response.get("usage"))
+    # print(f"MAAS Response: {json.dumps(response, indent=2)}") # Harness debug
 
     message = response.get("choices", [{}])[0].get("message", {})
     assistant_text = message.get("content") or ""

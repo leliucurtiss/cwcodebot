@@ -40,7 +40,10 @@ from .tools_helpers import (
     OpenAISSEDecoder,
 )
 from .anthropic import anthropic_router
-from .app_utils import prepare_chat_context
+from .app_utils import (
+    prepare_chat_context,
+    StatsTracker,
+)
 
 def create_app(config_path: str | None = None, config: AppConfig | None = None, gateway: MaasGateway | None = None) -> FastAPI:
     cfg = config or load_config(config_path)
@@ -229,13 +232,14 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
                 snippet = val_str[:100].replace('\n', ' ') + ('...' if val_len > 100 else '')
                 param_details.append(f"  - {k}: {val_len} chars ({snippet})")
             
-            breakdown_log = "Param Breakdown:\n" + "\n".join(param_details)
+            # breakdown_log = "Param Breakdown:\n" + "\n".join(param_details)
+            # logger.info(f"{breakdown_log}\nTotal Param Size: {total_param_size} chars\nTotal Payload Size: {total_payload_size} chars")
             total_payload_size = len(json.dumps(payload))
-            
-            logger.info(f"{breakdown_log}\nTotal Param Size: {total_param_size} chars\nTotal Payload Size: {total_payload_size} chars")
+            logger.info(f"Total Param {total_param_size} chars; Total Payload {total_payload_size} chars")
             # --- DIAGNOSTIC LOGGING END ---
 
             async def stream() -> AsyncGenerator[bytes, None]:
+                tracker = StatsTracker(payload['model'])
                 saw_native_tool = False
                 decoder = OpenAISSEDecoder()
 
@@ -257,20 +261,29 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
                             reasoning = delta.get("reasoning_content")
                             if isinstance(reasoning, str) and reasoning:
                                 # logger.debug(f"{reasoning}",end="",flush=True)
+                                tracker.update(reasoning)
                                 yield _reason_sse(reasoning)
                             
-                            #  Immediate Native Tool Calls
                             tool_calls = delta.get("tool_calls")
                             if tool_calls:
                                 saw_native_tool = True
+                                tracker.update(tool_calls)
                                 yield _tool_calls_sse(tool_calls)
+
                             content = delta.get("content")
                             if isinstance(content, str) and content:
+                                tracker.update(content)
                                 yield _content_sse(content)
 
             return StreamingResponse(stream(), media_type="text/event-stream")
 
+        # 1. Initialize
+        tracker = StatsTracker(payload['model'])
         response = await maas.chat_completion(payload)
+
+        # 2. Finalize immediately using the response usage
+        tracker.finalize(response.get("usage"))
+
         logger.debug(f"Raw MAAS response: {json.dumps(response)}")
         assistant_message = response.get("choices", [{}])[0].get("message", {})
         assistant_text = _extract_assistant_text(response)
