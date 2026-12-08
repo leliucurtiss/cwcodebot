@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any, AsyncGenerator
 
-from fastapi import FastAPI, Header, HTTPException, Response, Request
+from fastapi import FastAPI, Header, HTTPException, Response, Request, BackgroundTasks
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .config import AppConfig, load_config
@@ -352,6 +352,7 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
         req: ChatCompletionRequest,
         x_harness_project_id: str | None = Header(default=None),
         x_harness_conversation_id: str | None = Header(default=None),
+        # background_tasks: BackgroundTasks,
     ) -> Any:
         # # Print the messages and their length
         print_messages_length(req.messages,"request")
@@ -454,6 +455,7 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
                 assistant_message.pop("function_call", None)
         if assistant_text:
             storage.add_message(session.conversation.id, "assistant", assistant_text)
+            # background_tasks.add_task(app.state.extractor.process_and_commit, assistant_text)
         return response
 
     from .routes import knowledge

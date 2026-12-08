@@ -27,6 +27,29 @@ class WorkspaceReader:
             raise WorkspaceError("File does not exist")
         return candidate
 
+    def list_files(self, relative_path: str | None = None, extensions: set[str] | None = None) -> list[str]:
+        if extensions is None:
+            extensions = {".py", ".md"}
+
+        search_root = self.root
+        if relative_path:
+            search_root = (self.root / relative_path).resolve()
+            try:
+                search_root.relative_to(self.root)
+            except ValueError as exc:
+                raise WorkspaceError("Path escapes workspace root") from exc
+            if not search_root.is_dir():
+                raise WorkspaceError("Path is not a directory")
+
+        files = []
+        for p in search_root.rglob("*"):
+            if p.is_file() and p.suffix.lower() in extensions:
+                try:
+                    files.append(str(p.relative_to(self.root)))
+                except ValueError:
+                    pass
+        return files
+
     def read_text(self, relative_path: str) -> tuple[str, bool]:
         path = self.resolve(relative_path)
         if path.suffix.lower() in {".pdf", ".docx", ".doc"}:

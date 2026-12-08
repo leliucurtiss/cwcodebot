@@ -11,6 +11,36 @@ class VerifyRequest(BaseModel):
     verified: bool | None = None
     delete: bool = False
 
+class ScanRequest(BaseModel):
+    path: str | None = None
+
+@router.post("/scan")
+async def scan_workspace(request: Request, req: ScanRequest):
+    extractor = request.app.state.extractor
+    workspace = request.app.state.workspace
+
+    try:
+        files = workspace.list_files(relative_path=req.path)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    total_files = len(files)
+    facts_committed = 0
+
+    for file_path in files:
+        try:
+            text, _ = workspace.read_text(file_path)
+            committed = await extractor.process_and_commit(text)
+            facts_committed += committed
+        except Exception as e:
+            # Log error but continue scanning other files
+            print(f"Error processing {file_path}: {e}")
+
+    return {
+        "files_scanned": total_files,
+        "facts_committed": facts_committed
+    }
+
 @router.get("/graph")
 async def get_graph(request: Request):
     knowledge_manager = request.app.state.knowledge_manager
