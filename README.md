@@ -1,11 +1,13 @@
 # Local Code Assistant Harness MVP
 
 Minimal local-first OpenAI-compatible harness for VS Code Continue.
+It also exposes an Anthropic Messages API facade for Claude Code.
 
 Continue talks to this local server:
 
 ```text
-http://127.0.0.1:8000/v1
+For local: http://127.0.0.1:8000/v1
+For LAN:   http://serverip:8000/v1
 ```
 
 The harness rebuilds a bounded prompt for every request, stores project memory locally, and forwards each request to a stateless OpenAI-compatible Devstral MaaS endpoint.
@@ -41,7 +43,8 @@ Use `continue/config.yaml.template` as the Continue config starting point.
 Set Continue's model API base to:
 
 ```text
-http://127.0.0.1:8000/v1
+http://127.0.0.1:8000/v1 
+http://serverip:8000/v1
 ```
 
 Use any placeholder API key for Continue, for example `local`, because the harness owns the MaaS key.
@@ -52,6 +55,7 @@ Use any placeholder API key for Continue, for example `local`, because the harne
 GET  /health
 GET  /v1/models
 POST /v1/chat/completions
+POST /v1/messages
 POST /harness/projects
 GET  /harness/projects/{project_id}
 PUT  /harness/projects/{project_id}/memory
@@ -123,3 +127,17 @@ The first tests focus on:
 - context overflow prevention
 - workspace path isolation
 - OpenAI-compatible route behavior with a mocked MaaS gateway
+- Anthropic/OpenAI tool-definition, tool-call, and tool-result translation
+- fragmented SSE tool calls and text-emitted tool-call formats
+
+## Claude Code
+
+Point Claude Code's Anthropic base URL at the local harness, using the same host
+and port documented above. Claude Code tool definitions and `tool_result`
+messages are translated to OpenAI `tools` and `tool` messages before the
+request reaches MaaS. Native OpenAI `tool_calls` and common text-emitted tool
+formats are translated back into Anthropic `tool_use` blocks.
+
+The stream translator handles upstream SSE records split across arbitrary
+network chunks and assembles fragmented function arguments before emitting
+Anthropic `input_json_delta` events.

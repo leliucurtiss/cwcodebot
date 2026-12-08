@@ -2,31 +2,52 @@ from __future__ import annotations
 
 import json
 import uuid
+import re
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncGenerator
 
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, Header, HTTPException, Response, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from .config import AppConfig, load_config
 from .context import ContextPacker, message_content_to_text
-from .gateway import MaasGateway
+from .gateway import MaasGateway, MaasUpstreamError
 from .memory import MemoryManager
+from .logger import setup_logging
 from .models import (
     ChatCompletionRequest,
+    CompletionRequest,
     ConversationCreateRequest,
     ConversationMemoryUpdate,
     DebugContextRequest,
     ProjectCreateRequest,
     ProjectMemoryUpdate,
+    MessagesRequest,
+    ChatMessage,
 )
 from .session import SessionManager
 from .storage import Storage
 from .workspace import WorkspaceReader
 
+from .middleware import LoggingMiddleware
+from .app_utils import print_messages_length
+from .tools_helpers import (
+    _extract_assistant_text,
+    _reason_sse,
+    _content_sse,
+    _tool_calls_sse,
+    _translate_tool_call,
+    OpenAISSEDecoder,
+)
+from .anthropic import anthropic_router
+from .app_utils import (
+    prepare_chat_context,
+    StatsTracker,
+)
 
 def create_app(config_path: str | None = None, config: AppConfig | None = None, gateway: MaasGateway | None = None) -> FastAPI:
     cfg = config or load_config(config_path)
+    logger = setup_logging(cfg.log_level)
     storage = Storage(cfg.storage.sqlite_path)
     workspace = WorkspaceReader(cfg.workspace.root, cfg.context.max_file_bytes)
     context_builder = ContextPacker(cfg.context, workspace)
@@ -35,6 +56,7 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
     maas = gateway or MaasGateway(cfg.maas)
 
     app = FastAPI(title="Local Code Assistant Harness", version="0.1.0")
+    app.add_middleware(LoggingMiddleware, logger=logger)
     app.state.config = cfg
     app.state.storage = storage
     app.state.workspace = workspace
@@ -42,6 +64,30 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
     app.state.session_manager = session_manager
     app.state.memory_manager = memory_manager
     app.state.gateway = maas
+    app.state.logger = logger
+    @app.exception_handler(MaasUpstreamError)
+    async def maas_upstream_error_handler(request: Request, exc: MaasUpstreamError) -> JSONResponse:
+        logger.error(
+            "MaaS upstream error %s for %s %s: %s",
+            exc.status_code,
+            request.method,
+            request.url.path,
+            exc.detail,
+        )
+        return JSONResponse(
+            status_code=502,
+            content={
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": f"MaaS upstream returned HTTP {exc.status_code}: {exc.detail}",
+                },
+            },
+            headers={"x-harness-upstream-status": str(exc.status_code)},
+        )
+
+    # Specific routes are defined below.
+
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -49,12 +95,186 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
             "status": "ok",
             "workspace_root": str(cfg.workspace.root),
             "model": cfg.maas.default_model,
+            "maas_api_key_configured": bool(cfg.maas.api_key),
             "safe_input_budget": cfg.context.safe_input_budget,
+        }
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon():
+        return Response(status_code=204)
+
+    @app.get("/logs")
+    async def logs_page():
+        html_content = """
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <title>Harness Logs</title>
+            <style>
+                body { background: #1e1e1e; color: #d4d4d4; font-family: 'Cascadia Code', 'Courier New', monospace; padding: 20px; margin: 0; }
+                pre { background: #000;
+                    padding: 15px;
+                    border-radius: 5px;
+                    overflow: auto;
+                    white-space: pre-wrap;
+                    border: 1px solid #333;
+                    line-height: 1.4;
+                    max-height: 65vh;
+                }
+                .controls { margin-bottom: 15px; display: flex; align-items: center; gap: 15px; }
+                button { padding: 8px 16px; cursor: pointer; background: #333; color: #fff; border: 1px solid #555; border-radius: 4px; }
+                button:hover { background: #444; }
+                .status { font-size: 0.9em; color: #888; }
+            </style>
+        </head>
+        <body>
+            <h1>Harness Logs</h1>
+            <div class="controls">
+                <button onclick="fetchLogs()">Refresh Now</button>
+                <span class="status" id="status">Updating every 5s...</span>
+            </div>
+            <pre id="log-content">Loading logs...</pre>
+            <script>
+                async function fetchLogs() {
+                    try {
+                        const [logsRes, statsRes] = await Promise.all([
+                            fetch('/logs/content'),
+                            fetch('/logs/stats')
+                        ]);
+                        const text = await logsRes.text();
+                        const stats = await statsRes.json();
+
+                        const logEl = document.getElementById('log-content');
+                        logEl.textContent = text;
+                        logEl.scrollTop = logEl.scrollHeight;
+
+                        document.getElementById('status').textContent =
+                            `Last updated: ${new Date().toLocaleTimeString()} | Model: ${stats.model.padEnd(15, ' ')} | Tokens: ${stats.tokens.toLocaleString().padStart(10, ' ')} | TPS: ${stats.tps.toFixed(2).padStart(6, ' ')}`;
+                    } catch (e) {
+                        document.getElementById('log-content').textContent = 'Error fetching logs: ' + e;
+                    }
+                }
+                fetchLogs();
+                setInterval(fetchLogs, 5000);
+            </script>
+        </body>
+        </html>
+        """
+        return Response(content=html_content, media_type="text/html")
+
+    @app.get("/logs/content")
+    async def logs_content():
+        try:
+            # harness.log is created by scripts/run.sh in the project root
+            with open("harness.log", "r") as f:
+                lines = f.readlines()
+                return Response(content="".join(lines[-1000:]), media_type="text/plain")
+        except Exception as e:
+            return Response(content=f"Error reading logs: {str(e)}", status_code=500)
+
+    @app.get("/logs/stats")
+    async def logs_stats():
+        from .app_utils import global_stats
+        return {
+            "tps": global_stats.last_tps,
+            "model": global_stats.last_model,
+            "duration": global_stats.last_duration,
+            "tokens": global_stats.last_tokens,
+        }
+
+    @app.get("/health/upstream")
+    async def upstream_health() -> dict[str, Any]:
+        if not cfg.maas.api_key:
+            raise HTTPException(
+                status_code=503,
+                detail="maas.api_key is empty; OPENROUTER_API_KEY was not inherited by this server process",
+            )
+        verification = await maas.verify_upstream()
+        return {
+            "status": "ok",
+            "base_url": cfg.maas.base_url,
+            "configured_model": cfg.maas.default_model,
+            "authentication_verified": True,
+            **verification,
         }
 
     @app.get("/v1/models")
     async def models() -> dict[str, Any]:
         return await maas.list_models()
+
+    @app.head("/v1/models")
+    async def models_head():
+        """
+        HEAD request handler for /v1/models.
+        """
+        return Response(status_code=200)
+
+    # HEAD handler
+    @app.head("/v1/api/hello")
+    @app.head("/api/hello")
+    async def api_hello_head():
+        """
+        HEAD request handler — returns only headers, no body.
+        """
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).strftime('%a, %d %b %Y %H:%M:%S GMT')
+        return Response(
+            status_code=200,
+            headers={
+                "x-amzn-request-id": uuid.uuid4().hex,
+                "server": "cloudflare",
+                "date": now,
+                "content-type": "application/json",
+                "connection": "keep-alive",
+                "cache-control": "no-cache, no-store, must-revalidate",
+                "pragma": "no-cache",
+                "expires": "0",
+                "access-control-allow-origin": "*",
+                "access-control-allow-methods": "GET, POST, HEAD, OPTIONS",
+                "access-control-allow-headers": "*"
+            }
+        )
+
+    @app.post("/v1/completions")
+    async def completions(req: CompletionRequest) -> dict[str, Any]:
+        prompt = req.prompt
+        # Wrap the completion prompt into a chat request
+        chat_payload = {
+            "model": req.model or cfg.maas.default_model,
+            "messages": [
+                {"role": "user", "content": prompt}
+            ],
+            "temperature": req.temperature if req.temperature is not None else 0.0,
+            "max_tokens": req.max_tokens,
+        }
+        
+      
+        logger.info(f"[Autocomp] Calling MAAS with request (len:{len(prompt)} prompt: {prompt[:50]}")
+        try:
+            response = await maas.chat_completion(chat_payload)
+        except Exception as e:
+            logger.error(f"[Route] ERROR calling MAAS: {str(e)}")
+            raise HTTPException(status_code=500, detail=f"MAAS Gateway Error: {str(e)}")
+        
+        # Extract the content
+        assistant_text = _extract_assistant_text(response)
+        logger.info(f"[Autocomp] Received response from MAAS: {assistant_text[:50]}")
+        
+        # Return in OpenAI completions format
+        return {
+            "id": f"cmpl-{uuid.uuid4().hex[:12]}",
+            "object": "text_completion",
+            "created": 0, # Simplified
+            "model": chat_payload["model"],
+            "choices": [
+                {
+                    "text": assistant_text,
+                    "index": 0,
+                    "logprobs": None,
+                    "finish_reason": "stop"
+                }
+            ]
+        }
 
     @app.post("/v1/chat/completions")
     async def chat_completions(
@@ -62,102 +282,108 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
         x_harness_project_id: str | None = Header(default=None),
         x_harness_conversation_id: str | None = Header(default=None),
     ) -> Any:
-        session = session_manager.resolve(x_harness_project_id, x_harness_conversation_id)
-        memory = memory_manager.load(session.project, session.conversation)
-        stored = storage.list_messages(session.conversation.id)
-        context_files = req.context_files or []
-        built = context_builder.build(session.project, memory, stored, req.messages, context_files)
+        # # Print the messages and their length
+        print_messages_length(req.messages,"request")
+        if(req.context_files):
+            print(f" CW INFO: Context files requested by IDE: {req.context_files}")
 
-        for msg in req.messages:
-            if msg.role in {"user", "assistant"}:
-                storage.add_message(session.conversation.id, msg.role, message_content_to_text(msg.content))
+        session, built_messages, _ = await prepare_chat_context(
+            session_manager, memory_manager, storage, context_builder, logger,
+            req.messages, x_harness_project_id, x_harness_conversation_id, req.context_files
+        )
 
         payload = req.model_dump(exclude_none=True)
         payload["model"] = req.model or cfg.maas.default_model
-        payload["messages"] = built.messages
-        payload.pop("context_files", None)
-
+        payload["max_tokens"] = cfg.context.model_context_max
+        payload["messages"] = built_messages
+        # print(f"TRACE: Payload keys: {list(payload.keys())}")
+      
         if req.stream:
-            async def stream() -> Any:
-                async for chunk in maas.stream_chat_completion(payload):
-                    yield chunk
-                storage.add_message(session.conversation.id, "assistant", "[streamed response not captured by MVP]")
+            # --- DIAGNOSTIC LOGGING START ---
+            param_details = []
+            total_param_size = 0
+            
+            for k, v in payload.items():
+                if k in ('messages', 'model'):
+                    continue
+                
+                val_str = str(v)
+                val_len = len(val_str)
+                total_param_size += val_len
+                
+                # Create a snippet for the log (first 100 chars)
+                snippet = val_str[:100].replace('\n', ' ') + ('...' if val_len > 100 else '')
+                param_details.append(f"  - {k}: {val_len} chars ({snippet})")
+            
+            # breakdown_log = "Param Breakdown:\n" + "\n".join(param_details)
+            # logger.info(f"{breakdown_log}\nTotal Param Size: {total_param_size} chars\nTotal Payload Size: {total_payload_size} chars")
+            total_payload_size = len(json.dumps(payload))
+            print(f"CW INFO: REQU-> {"OpenAI":<10} Param {total_param_size:,} chars; Total Payload {total_payload_size:,} chars")
+            # --- DIAGNOSTIC LOGGING END ---
+
+            async def stream() -> AsyncGenerator[bytes, None]:
+                tracker = StatsTracker(payload['model'])
+                saw_native_tool = False
+                decoder = OpenAISSEDecoder()
+                final_usage = None
+
+                try:
+                    async for chunk in maas.stream_chat_completion(payload):
+                        for event in decoder.feed(chunk):
+                            if event == "[DONE]":
+                                # Determine finish reason based on native tool calls
+                                finish_reason = "tool_calls" if saw_native_tool else "stop"
+                                yield f"data: {json.dumps({'choices': [{'finish_reason': finish_reason}]})}\n\n".encode()
+                                yield b"data: [DONE]\n\n"
+                                return
+                            try:
+                                chunk_json = json.loads(event)
+                                if "usage" in chunk_json:
+                                    final_usage = chunk_json["usage"]
+                            except json.JSONDecodeError:
+                                continue
+
+                            for choice in chunk_json.get("choices", []):
+                                delta = choice.get("delta", {})
+                                reasoning = delta.get("reasoning_content")
+                                if isinstance(reasoning, str) and reasoning:
+                                    # logger.debug(f"{reasoning}",end="",flush=True)
+                                    tracker.update(reasoning)
+                                    yield _reason_sse(reasoning)
+
+                                tool_calls = delta.get("tool_calls")
+                                if tool_calls:
+                                    saw_native_tool = True
+                                    tracker.update(tool_calls)
+                                    yield _tool_calls_sse(tool_calls)
+
+                                content = delta.get("content")
+                                if isinstance(content, str) and content:
+                                    tracker.update(content)
+                                    yield _content_sse(content)
+                finally:
+                    tracker.finalize(final_usage)
 
             return StreamingResponse(stream(), media_type="text/event-stream")
 
+        # 1. No stream response
         response = await maas.chat_completion(payload)
+
+        logger.debug(f"Raw MAAS response: {json.dumps(response)}")
+        assistant_message = response.get("choices", [{}])[0].get("message", {})
         assistant_text = _extract_assistant_text(response)
+        if assistant_text and not assistant_message.get("tool_calls"):
+            translated, remaining = _translate_tool_call(assistant_text)
+            if translated:
+                tool_event = json.loads(translated)
+                assistant_message["tool_calls"] = tool_event["choices"][0]["delta"]["tool_calls"]
+                assistant_message["content"] = remaining or None
+                assistant_message.pop("function_call", None)
         if assistant_text:
             storage.add_message(session.conversation.id, "assistant", assistant_text)
         return response
 
-    @app.post("/harness/projects")
-    async def create_project(req: ProjectCreateRequest) -> dict[str, Any]:
-        project_id = req.project_id or f"proj-{uuid.uuid4().hex[:12]}"
-        root_path = str(Path(req.root_path).expanduser().resolve()) if req.root_path else str(cfg.workspace.root)
-        project = storage.get_or_create_project(project_id, root_path, req.memory_summary)
-        return project.__dict__
-
-    @app.get("/harness/projects/{project_id}")
-    async def get_project(project_id: str) -> dict[str, Any]:
-        project = storage.get_project(project_id)
-        if not project:
-            raise HTTPException(404, "Project not found")
-        return project.__dict__
-
-    @app.put("/harness/projects/{project_id}/memory")
-    async def update_project_memory(project_id: str, req: ProjectMemoryUpdate) -> dict[str, Any]:
-        if not storage.get_project(project_id):
-            raise HTTPException(404, "Project not found")
-        project = memory_manager.update_project_memory(project_id, req.memory_summary)
-        return project.__dict__
-
-    @app.post("/harness/conversations")
-    async def create_conversation(req: ConversationCreateRequest) -> dict[str, Any]:
-        if not storage.get_project(req.project_id):
-            raise HTTPException(404, "Project not found")
-        conv = storage.get_or_create_conversation(req.conversation_id, req.project_id)
-        return conv.__dict__
-
-    @app.get("/harness/conversations/{conversation_id}")
-    async def get_conversation(conversation_id: str) -> dict[str, Any]:
-        conv = storage.get_conversation(conversation_id)
-        if not conv:
-            raise HTTPException(404, "Conversation not found")
-        messages = [msg.__dict__ for msg in storage.list_messages(conversation_id, limit=500)]
-        return {"conversation": conv.__dict__, "messages": messages}
-
-    @app.put("/harness/conversations/{conversation_id}/memory")
-    async def update_conversation_memory(conversation_id: str, req: ConversationMemoryUpdate) -> dict[str, Any]:
-        if not storage.get_conversation(conversation_id):
-            raise HTTPException(404, "Conversation not found")
-        conv = memory_manager.update_conversation_memory(conversation_id, req.memory_summary)
-        return conv.__dict__
-
-    @app.post("/harness/debug/context")
-    async def debug_context(req: DebugContextRequest) -> dict[str, Any]:
-        session = session_manager.resolve(req.project_id, req.conversation_id)
-        memory = memory_manager.load(session.project, session.conversation)
-        stored = storage.list_messages(session.conversation.id)
-        built = context_builder.build(session.project, memory, stored, req.messages, req.context_files)
-        return {
-            "project_id": session.project.id,
-            "conversation_id": session.conversation.id,
-            "messages": built.messages,
-            "estimated_tokens": built.estimated_tokens,
-            "discarded": built.discarded,
-            "token_breakdown": built.token_breakdown,
-        }
+    # Include the anthropic_router last so its catch-all doesn't intercept other routes
+    app.include_router(anthropic_router)
 
     return app
-
-
-def _extract_assistant_text(response: dict[str, Any]) -> str:
-    try:
-        message = response.get("choices", [{}])[0].get("message", {})
-        content = message.get("content", "")
-        if isinstance(content, str):
-            return content
-        return json.dumps(content, ensure_ascii=False)
-    except Exception:
-        return ""
