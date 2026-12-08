@@ -88,6 +88,29 @@ class Storage:
                     created_at TEXT NOT NULL,
                     FOREIGN KEY(conversation_id) REFERENCES conversations(id)
                 );
+
+                CREATE TABLE IF NOT EXISTS kn_nodes (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    type TEXT NOT NULL,
+                    metadata TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS kn_edges (
+                    id TEXT PRIMARY KEY,
+                    source_id TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    predicate TEXT NOT NULL,
+                    source_ref TEXT NOT NULL,
+                    strength REAL NOT NULL DEFAULT 1.0,
+                    verified INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(source_id) REFERENCES kn_nodes(id),
+                    FOREIGN KEY(target_id) REFERENCES kn_nodes(id)
+                );
                 """
             )
             columns = {
@@ -96,6 +119,13 @@ class Storage:
             }
             if "memory_summary" not in columns:
                 conn.execute("ALTER TABLE conversations ADD COLUMN memory_summary TEXT NOT NULL DEFAULT ''")
+
+            edge_columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(kn_edges)").fetchall()
+            }
+            if "verified" not in edge_columns:
+                conn.execute("ALTER TABLE kn_edges ADD COLUMN verified INTEGER NOT NULL DEFAULT 0")
 
     def get_or_create_project(self, project_id: str, root_path: str, memory_summary: str = "") -> Project:
         with self.session() as conn:

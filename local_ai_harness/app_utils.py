@@ -60,6 +60,8 @@ async def prepare_chat_context(
     project_id: Optional[str],
     conversation_id: Optional[str],
     context_files: Optional[List[str]] = None,
+    knowledge_manager: Any = None,
+    anchor_resolver: Any = None,
 ) -> Tuple[Any, Any, List[dict[str, str]]]:
     """
     Common logic to resolve session, load memory, build context, and save messages.
@@ -70,14 +72,16 @@ async def prepare_chat_context(
     memory = []
     # stored = storage.list_messages(session.conversation.id)
     stored = []
-    
+
     try:
         built = context_builder.build(
-            session.project, 
-            memory, 
-            stored, 
-            messages, 
-            context_files or []
+            session.project,
+            memory,
+            stored,
+            messages,
+            context_files or [],
+            knowledge_manager=knowledge_manager,
+            anchor_resolver=anchor_resolver,
         )
     except ValueError as e:
         logger.error(f"Context building error: {e}")

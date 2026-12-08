@@ -44,6 +44,9 @@ from .app_utils import (
     prepare_chat_context,
     StatsTracker,
 )
+from .knowledge import KnowledgeManager
+from .extraction import KnowledgeExtractor
+from .anchors import SymbolicAnchorResolver
 
 def create_app(config_path: str | None = None, config: AppConfig | None = None, gateway: MaasGateway | None = None) -> FastAPI:
     cfg = config or load_config(config_path)
@@ -53,7 +56,10 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
     context_builder = ContextPacker(cfg.context, workspace)
     session_manager = SessionManager(storage, str(cfg.workspace.root))
     memory_manager = MemoryManager(storage)
+    knowledge_manager = KnowledgeManager(storage)
+    anchor_resolver = SymbolicAnchorResolver(cfg.workspace.root)
     maas = gateway or MaasGateway(cfg.maas)
+    extractor = KnowledgeExtractor(maas, knowledge_manager, anchor_resolver)
 
     app = FastAPI(title="Local Code Assistant Harness", version="0.1.0")
     app.add_middleware(LoggingMiddleware, logger=logger)
@@ -69,6 +75,9 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
     app.state.context_builder = context_builder
     app.state.session_manager = session_manager
     app.state.memory_manager = memory_manager
+    app.state.knowledge_manager = knowledge_manager
+    app.state.anchor_resolver = anchor_resolver
+    app.state.extractor = extractor
     app.state.gateway = maas
     app.state.logger = logger
     @app.exception_handler(MaasUpstreamError)
@@ -157,6 +166,8 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
     @app.get("/favicon.ico", include_in_schema=False)
     async def favicon():
         try:
+            # The favicon.svg is located in the project root
+            # We use the current working directory since gunicorn/uvicorn usually run from root
             with open("favicon.svg", "rb") as f:
                 return Response(content=f.read(), media_type="image/svg+xml")
         except Exception:
@@ -349,7 +360,9 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
 
         session, built_messages, _ = await prepare_chat_context(
             session_manager, memory_manager, storage, context_builder, logger,
-            req.messages, x_harness_project_id, x_harness_conversation_id, req.context_files
+            req.messages, x_harness_project_id, x_harness_conversation_id, req.context_files,
+            knowledge_manager=app.state.knowledge_manager,
+            anchor_resolver=app.state.anchor_resolver,
         )
 
         payload = req.model_dump(exclude_none=True)
@@ -443,6 +456,8 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
             storage.add_message(session.conversation.id, "assistant", assistant_text)
         return response
 
+    from .routes import knowledge
+    app.include_router(knowledge.router)
     # Include the anthropic_router last so its catch-all doesn't intercept other routes
     app.include_router(anthropic_router)
 

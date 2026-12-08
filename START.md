@@ -12,7 +12,7 @@ Get Claude Code talking to your local harness in three steps:
 2. **Redirect to Harness**
    Point Claude Code to your local server instance. Since the harness manages the actual API keys, you can use the pilot key  for test but better apply an official one in hours::
    ```bash
-   export ANTHROPIC_BASE_URL=http://<gatewayip>:8000
+   export ANTHROPIC_BASE_URL=http://10.14.16.76:8000
    export ANTHROPIC_API_KEY=sk-api03-pilot-key
    ```
 
@@ -22,14 +22,8 @@ Get Claude Code talking to your local harness in three steps:
    ```
 
 ## 🔒 HTTPS & SSL Setup
+The harness supports HTTPS. Currently the harness manage SSL by Self-signed cert that is genearted on harness Lab machine. 
 
-For secure connections or specific integration requirements, the harness supports HTTPS. 
-
-**How to enable:**
-Place `cert.pem` and `key.pem` in the project root directory. The `scripts/run.sh` script automatically detects these files and configures the server for SSL.
-
-**Generate self-signed certificates:**
-If you don't have certificates, you can generate them using OpenSSL:
 ```bash
 openssl req -x509 -newkey rsa:4096 -keyout key.pem -out cert.pem -sha256 -days 365 -nodes
 ```

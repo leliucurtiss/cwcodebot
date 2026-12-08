@@ -8,6 +8,8 @@ from .memory import HierarchicalMemory
 from .models import ChatMessage
 from .storage import Project, StoredMessage
 from .workspace import WorkspaceError, WorkspaceReader
+from .knowledge import KnowledgeManager
+from .anchors import SymbolicAnchorResolver
 
 
 def message_content_to_text(content: Any) -> str:
@@ -133,6 +135,8 @@ class ContextBuilder:
         stored_messages: list[StoredMessage],
         incoming_messages: list[ChatMessage],
         context_files: list[str],
+        knowledge_manager: KnowledgeManager | None = None,
+        anchor_resolver: SymbolicAnchorResolver | None = None,
     ) -> ContextBuildResult:
         budget = self.config.safe_input_budget
         discarded: list[str] = []
@@ -184,6 +188,15 @@ class ContextBuilder:
         #         discarded.append("explicit_files")
 
         # Incoming messages carry the active protocol state and are never evicted.
+
+        # Inject Verified Knowledge
+        knowledge_text = self._inject_verified_knowledge(incoming_messages, knowledge_manager, anchor_resolver)
+        if knowledge_text:
+            knowledge_message = {"role": "system", "content": knowledge_text}
+            result.append(knowledge_message)
+            knowledge_cost = self._message_tokens(knowledge_message)
+            breakdown["verified_knowledge"] = knowledge_cost
+
         result.extend(incoming_messages_dicts)
         for role_message in incoming_messages_dicts:
             role = str(role_message.get("role", ""))
@@ -200,5 +213,71 @@ class ContextBuilder:
             discarded=discarded,
             token_breakdown=breakdown,
         )
+
+    def _inject_verified_knowledge(
+        self,
+        incoming_messages: list[ChatMessage],
+        knowledge_manager: KnowledgeManager | None,
+        anchor_resolver: SymbolicAnchorResolver | None,
+    ) -> str:
+        if not knowledge_manager or not anchor_resolver or not incoming_messages:
+            return ""
+
+        # Use the last user message as the query
+        query = ""
+        for msg in reversed(incoming_messages):
+            if msg.role == "user":
+                query = message_content_to_text(msg.content)
+                break
+
+        if not query:
+            return ""
+
+        # 1. Retrieve relevant knowledge based on the current query
+        nodes = knowledge_manager.search_nodes(query)
+        if not nodes:
+            return ""
+
+        verified_facts = []
+        seen_edges = set()
+
+        for node in nodes:
+            edges = knowledge_manager.get_neighbors(node.name)
+            for edge in edges:
+                edge_id = edge['id']
+                if edge_id in seen_edges:
+                    continue
+                seen_edges.add(edge_id)
+
+                # 2. JIT Verification: Resolve symbolic anchor and fetch raw code
+                ref = edge.get('source_ref')
+                if not ref:
+                    continue
+
+                anchor = anchor_resolver.resolve(ref)
+                if not anchor:
+                    continue # Fact not supported by current code
+
+                try:
+                    text, _ = self.workspace.read_text(anchor.file_path)
+                    lines = text.splitlines()
+                    # Anchor lines are 1-indexed
+                    code_snippet = "\n".join(lines[anchor.start_line-1 : anchor.end_line])
+
+                    # Verify the symbol is actually present in the resolved snippet
+                    if anchor.symbol in code_snippet:
+                        source_name = edge.get('source_name', 'Unknown')
+                        target_name = edge.get('target_name', 'Unknown')
+                        predicate = edge.get('predicate', 'relates to')
+
+                        fact = f"{source_name} {predicate} {target_name}"
+                        verified_facts.append(f"- {fact}\n  Proof: {ref}\n  Code:\n```\n{code_snippet}\n```")
+                except Exception:
+                    continue
+
+        if not verified_facts:
+            return ""
+
+        return "\n\n### Verified Project Knowledge\n" + "\n\n".join(verified_facts)
 
 ContextPacker = ContextBuilder
