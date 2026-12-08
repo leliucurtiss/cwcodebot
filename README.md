@@ -1,19 +1,10 @@
-# Local Code Assistant Harness MVP
+# Local Code Assistant Harness
 
-Minimal local-first OpenAI-compatible harness for VS Code Continue.
-It also exposes an Anthropic Messages API facade for Claude Code.
+A stateful proxy between LLM clients (like Claude Code and VS Code Copilot Chat) and stateless OpenAI-compatible MaaS endpoints. It manages project/conversation memory and rebuilds bounded prompts for every request.
 
-Continue talks to this local server:
+## ## 🛠️ Server Installation & Setup
 
-```text
-For local: http://127.0.0.1:8000/v1
-For LAN:   http://serverip:8000/v1
-```
-
-The harness rebuilds a bounded prompt for every request, stores project memory locally, and forwards each request to a stateless OpenAI-compatible Devstral MaaS endpoint.
-
-## Quick Start
-
+### 1. Environment Setup
 ```bash
 python -m venv .venv
 source .venv/bin/activate
@@ -21,69 +12,32 @@ pip install -r requirements.txt
 cp config.example.yaml config.yaml
 ```
 
-Edit `config.yaml`:
+### 2. Configuration
+Edit `config.yaml` to set your upstream provider:
+- `maas.base_url`: Your OpenAI-compatible `/v1` URL.
+- `maas.api_key`: Your API key (or use `${DEVSTRAL_API_KEY}`).
+- `maas.default_model`: The model name provided by your MaaS.
+- `workspace.root`: Local project path to expose read-only to the harness.
 
-- `maas.base_url`: your Devstral OpenAI-compatible `/v1` URL
-- `maas.api_key`: preferably `${DEVSTRAL_API_KEY}`
-- `maas.default_model`: your Devstral model name
-- `workspace.root`: local project path to expose read-only to the harness
-
-Then run:
-
+### 3. Run the Server
 ```bash
-export DEVSTRAL_API_KEY="..."
-export DEVSTRAL_MODEL="devstral"
+export DEVSTRAL_API_KEY="your-key-here"
 bash scripts/run.sh
 ```
 
-## Continue Config
+## 🏗️ Architecture & Design
 
-Use `continue/config.yaml.template` as the Continue config starting point.
+The harness follows a linear pipeline:
+`Client Request` $\rightarrow$ `SessionManager` $\rightarrow$ `MemoryManager` $\rightarrow$ `ContextPacker` $\rightarrow$ `MaasGateway` $\rightarrow$ `Upstream LLM`.
 
-Set Continue's model API base to:
+### Key Components
+- **`SessionManager`**: Resolves project and conversation IDs from `X-Harness-Project-ID` and `X-Harness-Conversation-ID` headers.
+- **`MemoryManager`**: Manages hierarchical memory (Project $\rightarrow$ Conversation $\rightarrow$ Recent Messages) stored in SQLite.
+- **`ContextPacker`**: Rebuilds the bounded prompt for every request, integrating memory and workspace content.
+- **`WorkspaceReader`**: Provides strictly read-only access to the local filesystem.
+- **`MaasGateway`**: Handles communication with the upstream API.
 
-```text
-http://127.0.0.1:8000/v1 
-http://serverip:8000/v1
-```
-
-Use any placeholder API key for Continue, for example `local`, because the harness owns the MaaS key.
-
-## Native Harness Endpoints
-
-```text
-GET  /health
-GET  /v1/models
-POST /v1/chat/completions
-POST /v1/messages
-POST /harness/projects
-GET  /harness/projects/{project_id}
-PUT  /harness/projects/{project_id}/memory
-POST /harness/conversations
-GET  /harness/conversations/{conversation_id}
-PUT  /harness/conversations/{conversation_id}/memory
-POST /harness/debug/context
-```
-
-Project/session metadata can be supplied through:
-
-```text
-X-Harness-Project-ID
-X-Harness-Conversation-ID
-```
-
-If headers are absent, the harness uses a default project and conversation for development.
-
-## MVP Feature Check
-
-This MVP includes the three core pieces:
-
-- `SessionManager`: resolves `project_id` and `conversation_id`, using defaults when Continue/Copilot Chat do not send harness headers.
-- `MemoryManager`: loads hierarchical memory for the request.
-- `ContextPacker`: rebuilds a fresh bounded prompt for every stateless MaaS call.
-
-Memory hierarchy:
-
+### Memory and Knowlege  Hierarchy
 ```text
 project memory
   -> conversation memory
@@ -91,53 +45,17 @@ project memory
           -> explicit files from workspace/raw
 ```
 
-## Raw Source Files
+## 🔌 Other Integrations
 
-Put original read-only materials in:
+### VS Code Copilot Chat
+Configure Copilot Chat to use the local harness API base at `http://127.0.0.1:8000/v1`. Use any placeholder API key (e.g., `local`), as the harness manages the actual MaaS credentials.
 
-```text
-./raw
-```
-
-The harness can include PDF and Word files as explicit context:
-
-```json
-{
-  "messages": [{"role": "user", "content": "Summarize the requirements."}],
-  "context_files": ["raw/requirements.pdf", "raw/spec.docx"]
-}
-```
-
-The MVP supports `.pdf` and `.docx`. Legacy `.doc` is intentionally not supported; convert it to `.docx`.
-
-## Tests
-
+## 🧪 Testing
+Run the test suite:
 ```bash
 pytest
 ```
-
-Without pytest installed, a basic route smoke test can be run after the server starts:
-
+Or run the basic route smoke test:
 ```bash
 bash scripts/smoke.sh
 ```
-
-The first tests focus on:
-
-- context overflow prevention
-- workspace path isolation
-- OpenAI-compatible route behavior with a mocked MaaS gateway
-- Anthropic/OpenAI tool-definition, tool-call, and tool-result translation
-- fragmented SSE tool calls and text-emitted tool-call formats
-
-## Claude Code
-
-Point Claude Code's Anthropic base URL at the local harness, using the same host
-and port documented above. Claude Code tool definitions and `tool_result`
-messages are translated to OpenAI `tools` and `tool` messages before the
-request reaches MaaS. Native OpenAI `tool_calls` and common text-emitted tool
-formats are translated back into Anthropic `tool_use` blocks.
-
-The stream translator handles upstream SSE records split across arbitrary
-network chunks and assembles fragmented function arguments before emitting
-Anthropic `input_json_delta` events.

@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-
 import yaml
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
@@ -47,6 +46,11 @@ def _expand_env(value: Any, environment: dict[str, str]) -> Any:
     return value
 
 @dataclass(frozen=True)
+class AuthConfig:
+    api_keys: list[str] = field(default_factory=list)
+    public_paths: list[str] = field(default_factory=lambda: ["/logs", "/health", "/favicon.ico"])
+
+@dataclass(frozen=True)
 class ServerConfig:
     host: str = "0.0.0.0"
     port: int = 8000
@@ -80,6 +84,7 @@ class StorageConfig:
 class AppConfig:
     server: ServerConfig
     maas: MaasConfig
+    auth: AuthConfig
     context: ContextConfig
     workspace: WorkspaceConfig
     storage: StorageConfig
@@ -104,6 +109,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     context = data.get("context", {})
     workspace = data.get("workspace", {})
     storage = data.get("storage", {})
+    auth = data.get("auth", {})
 
     base_url = str(maas.get("base_url", "")).rstrip("/")
     if not base_url:
@@ -139,6 +145,10 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         ),
         storage=StorageConfig(
             sqlite_path=Path(storage.get("sqlite_path", "./data/harness.db")).expanduser(),
+        ),
+        auth=AuthConfig(
+            api_keys=[str(k).strip() for k in auth.get("api_keys", [])],
+            public_paths=[str(p).strip() for p in auth.get("public_paths", ["/logs", "/health", "/favicon.ico"])],
         ),
         log_level="INFO",
     )

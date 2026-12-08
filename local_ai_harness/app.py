@@ -29,7 +29,7 @@ from .session import SessionManager
 from .storage import Storage
 from .workspace import WorkspaceReader
 
-from .middleware import LoggingMiddleware
+from .middleware import LoggingMiddleware, APIKeyMiddleware
 from .app_utils import print_messages_length
 from .tools_helpers import (
     _extract_assistant_text,
@@ -57,6 +57,12 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
 
     app = FastAPI(title="Local Code Assistant Harness", version="0.1.0")
     app.add_middleware(LoggingMiddleware, logger=logger)
+    app.add_middleware(
+        APIKeyMiddleware, 
+        authorized_keys=cfg.auth.api_keys, 
+        logger=logger,
+        excluded_paths=cfg.auth.public_paths
+    )
     app.state.config = cfg
     app.state.storage = storage
     app.state.workspace = workspace
@@ -99,9 +105,62 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
             "safe_input_budget": cfg.context.safe_input_budget,
         }
 
+    # @app.get("/", response_class=Response)
+    @app.get("/start")
+    async def readme():
+        try:
+            readme_path = Path("START.md")
+            if not readme_path.exists():
+                return Response(content="START.md not found", status_code=404)
+            content = readme_path.read_text(encoding="utf-8")
+            
+            html_content = f"""
+            <!DOCTYPE html>
+            <html>
+            <head>
+                <title>Harness Start</title>
+                <meta charset="utf-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1">
+                <link rel="icon" href="/favicon.ico" type="image/svg+xml">
+                <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/github-markdown-css/5.5.1/github-markdown-dark.min.css">
+                <style>
+                    body {{ background-color: #0d1117; margin: 0; padding: 0; }}
+                    .markdown-body {{
+                        box-sizing: border-box;
+                        min-width: 200px;
+                        max-width: 980px;
+                        margin: 0 auto;
+                        padding: 45px;
+                    }}
+                    @media (max-width: 767px) {{
+                        .markdown-body {{ padding: 15px; }}
+                    }}
+                </style>
+            </head>
+            <body class="markdown-body">
+                <div id="content" style="display:none;">{content}</div>
+                <div id="render">Loading START...</div>
+                <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+                <script>
+                    document.addEventListener('DOMContentLoaded', () => {{
+                        const rawContent = document.getElementById('content').textContent;
+                        document.getElementById('render').innerHTML = marked.parse(rawContent);
+                    }});
+                </script>
+            </body>
+            </html>
+            """
+            return Response(content=html_content, media_type="text/html")
+        except Exception as e:
+            return Response(content=f"Error reading README: {str(e)}", status_code=500)
+
     @app.get("/favicon.ico", include_in_schema=False)
     async def favicon():
-        return Response(status_code=204)
+        try:
+            with open("favicon.svg", "rb") as f:
+                return Response(content=f.read(), media_type="image/svg+xml")
+        except Exception:
+            return Response(status_code=204)
 
     @app.get("/logs")
     async def logs_page():
@@ -110,6 +169,7 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
         <html>
         <head>
             <title>Harness Logs</title>
+            <link rel="icon" href="/favicon.ico" type="image/svg+xml">
             <style>
                 body { background: #1e1e1e; color: #d4d4d4; font-family: 'Cascadia Code', 'Courier New', monospace; padding: 20px; margin: 0; }
                 pre { background: #000;
@@ -387,3 +447,6 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
     app.include_router(anthropic_router)
 
     return app
+
+# Global app instance for Gunicorn/Uvicorn when not using the factory pattern
+app = create_app()
