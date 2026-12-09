@@ -23,6 +23,24 @@ class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+class EmbeddingsRequest(BaseModel):
+    model: str | None = None
+    input: str | list[str]
+    encoding_format: str | None = "float"
+
+    model_config = ConfigDict(extra="allow")
+
+
+class ResponsesRequest(BaseModel):
+    model: str | None = None
+    instructions: str | None = None
+    tools: list[Any] | None = None
+    input: list[Any] | None = None
+    stream: bool = False
+
+    model_config = ConfigDict(extra="allow")
+
+
 class MessagesRequest(BaseModel):
     model: str | None = None
     messages: list[ChatMessage]

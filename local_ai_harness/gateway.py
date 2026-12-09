@@ -41,6 +41,13 @@ class MaasGateway:
                         model["id"] = f"{model['id']}-cwcode"
             return data
 
+    async def embeddings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        url = f"{self.config.base_url}/embeddings"
+        async with httpx.AsyncClient(timeout=self.config.timeout_seconds) as client:
+            response = await client.post(url, headers=self._headers(), json=payload)
+            self._raise_for_status(response)
+            return response.json()
+
     async def chat_completion(self, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.config.base_url}/chat/completions"
         async with httpx.AsyncClient(timeout=self.config.timeout_seconds) as client:
