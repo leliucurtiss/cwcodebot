@@ -30,51 +30,143 @@ class SymbolicAnchorResolver:
             return None
 
         file_rel_path, symbol = reference.split(" :: ", 1)
-        file_path = self.workspace_root / file_rel_path
+        # Strip trailing parentheses and whitespace from symbols like 'add_node()'
+        symbol_clean = symbol.rstrip('()').strip()
 
+        # Try to resolve the file path
+        file_path = self.workspace_root / file_rel_path
+        actual_rel_path = file_rel_path
         if not file_path.exists():
-            return None
+            # Fallback: try adding 'local_ai_harness/' prefix if the LLM forgot it
+            alt_rel_path = Path("local_ai_harness") / file_rel_path
+            alt_path = self.workspace_root / alt_rel_path
+            if alt_path.exists():
+                file_path = alt_path
+                actual_rel_path = str(alt_rel_path)
+            else:
+                return None
 
         try:
             content = file_path.read_text(encoding="utf-8").splitlines()
 
-            # Look for the symbol definition (e.g., 'def validate_token' or 'class UserService')
-            # This is a simplified regex; for a production system, we would use the 'ast' module.
-            pattern = re.compile(rf"(def|class)\s+({re.escape(symbol)})")
+            # Strategy 1: Qualified symbol (e.g., 'KnowledgeManager.add_node')
+            # We exclude route-like symbols from this strategy
+            if "." in symbol_clean and not any(symbol_clean.startswith(verb) for verb in ["GET ", "POST ", "PUT ", "DELETE ", "PATCH "]):
+                class_name, method_name = symbol_clean.rsplit(".", 1)
+                class_pattern = re.compile(rf"class\s+({re.escape(class_name)})\b")
+                class_line = -1
+                for i, line in enumerate(content):
+                    if class_pattern.search(line):
+                        class_line = i + 1
+                        break
 
-            start_line = -1
+                if class_line != -1:
+                    method_pattern = re.compile(rf"def\s+({re.escape(method_name)})\b")
+                    for i in range(class_line - 1, len(content)):
+                        line = content[i]
+                        if i > class_line - 1:
+                            indent = len(line) - len(line.lstrip())
+                            class_line_text = content[class_line - 1]
+                            class_indent = len(class_line_text) - len(class_line_text.lstrip())
+                            if line.strip() and indent <= class_indent:
+                                break
+                        if method_pattern.search(line):
+                            return self._calculate_anchor(actual_rel_path, symbol, i + 1, content)
+
+            # Strategy 2: Routes (e.g., 'GET /harness/knowledge/graph')
+            if any(symbol_clean.startswith(verb) for verb in ["GET ", "POST ", "PUT ", "DELETE ", "PATCH "]):
+                parts = symbol_clean.split(" ", 1)
+                if len(parts) == 2:
+                    verb, path = parts
+                    path_norm = path.rstrip('/')
+
+                    # We use a regex to find the path in the decorator, {
+                    # and then verify it's a suffix of our requested path.
+                    # This handles router prefixes.
+                    route_pattern = re.compile(
+                        rf"@\w+\.{verb.lower()}\s*\(\s*['\"]([^'\"]+)['\"]\s*\)",
+                        re.IGNORECASE
+                    )
+                    for i, line in enumerate(content):
+                        match = route_pattern.search(line)
+                        if match:
+                            decorator_path = match.group(1).rstrip('/')
+                            if path_norm.endswith(decorator_path):
+                                # The route anchor should include the decorator and the following function
+                                func_start = i + 1
+                                while func_start < len(content) and not content[func_start].strip():
+                                    func_start += 1
+
+                                if func_start < len(content) and "def " in content[func_start]:
+                                    anchor = self._calculate_anchor(actual_rel_path, symbol, func_start + 1, content)
+                                    anchor.start_line = i + 1 # Expand start to include decorator
+                                    return anchor
+                                else:
+                                    return self._calculate_anchor(actual_rel_path, symbol, i + 1, content, is_block=False)
+                            # The route anchor should include the decorator and the following function
+                            # Find the actual 'def' line to calculate the block correctly
+                            func_start = i + 1
+                            while func_start < len(content) and not content[func_start].strip():
+                                func_start += 1
+
+                            if func_start < len(content) and "def " in content[func_start]:
+                                anchor = self._calculate_anchor(actual_rel_path, symbol, func_start + 1, content)
+                                anchor.start_line = i + 1 # Expand start to include decorator
+                                return anchor
+                            else:
+                                return self._calculate_anchor(actual_rel_path, symbol, i + 1, content, is_block=False)
+
+            # Strategy 3: Standard def/class (the original one, with word boundaries)
+            pattern = re.compile(rf"(def|class)\s+({re.escape(symbol_clean)})\b")
             for i, line in enumerate(content):
                 if pattern.search(line):
-                    start_line = i + 1
-                    break
+                    return self._calculate_anchor(actual_rel_path, symbol, i + 1, content)
 
-            if start_line == -1:
-                return None
+            # Strategy 4: SQL Tables (e.g., 'nodes' in storage.py)
+            table_pattern = re.compile(rf"CREATE TABLE\s+(?:IF NOT EXISTS\s+)?(\w*?{re.escape(symbol_clean)}\w*)", re.IGNORECASE)
+            for i, line in enumerate(content):
+                if table_pattern.search(line):
+                    return self._calculate_anchor(actual_rel_path, symbol, i + 1, content, is_block=False)
 
-            # Determine the end of the block based on indentation
-            # 1. Get the indentation of the definition line
-            def_line = content[start_line - 1]
-            indent = len(def_line) - len(def_line.lstrip())
+            # Strategy 5: Aliases (e.g., 'ContextPacker = ContextBuilder')
+            alias_pattern = re.compile(rf"^{re.escape(symbol_clean)}\s*=")
+            for i, line in enumerate(content):
+                if alias_pattern.search(line):
+                    return self._calculate_anchor(actual_rel_path, symbol, i + 1, content, is_block=False)
 
-            end_line = start_line
-            for i in range(start_line, len(content)):
-                line = content[i]
-                if not line.strip():
-                    continue # Ignore empty lines
+            # Strategy 6: Fallback standalone token search
+            if len(symbol_clean) > 2:
+                token_pattern = re.compile(rf"\b{re.escape(symbol_clean)}\b")
+                for i, line in enumerate(content):
+                    if token_pattern.search(line):
+                        return self._calculate_anchor(actual_rel_path, symbol, i + 1, content, is_block=False)
 
-                current_indent = len(line) - len(line.lstrip())
-                if current_indent <= indent:
-                    break
-                end_line = i + 1
-
-            return Anchor(
-                file_path=str(file_rel_path),
-                symbol=symbol,
-                start_line=start_line,
-                end_line=end_line
-            )
-
+            return None
         except Exception:
             return None
+
+    def _calculate_anchor(self, file_rel_path: str, symbol: str, start_line: int, content: list[str], is_block: bool = True) -> Anchor:
+        if not is_block:
+            return Anchor(file_path=file_rel_path, symbol=symbol, start_line=start_line, end_line=start_line)
+
+        def_line = content[start_line - 1]
+        indent = len(def_line) - len(def_line.lstrip())
+
+        end_line = start_line
+        for i in range(start_line, len(content)):
+            line = content[i]
+            if not line.strip():
+                continue
+            current_indent = len(line) - len(line.lstrip())
+            if current_indent <= indent:
+                break
+            end_line = i + 1
+
+        return Anchor(
+            file_path=file_rel_path,
+            symbol=symbol,
+            start_line=start_line,
+            end_line=end_line
+        )
 
 from dataclasses import dataclass
