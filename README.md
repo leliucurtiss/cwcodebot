@@ -50,6 +50,28 @@ project memory
 ### VS Code Copilot Chat
 Configure Copilot Chat to use the local harness API base at `http://127.0.0.1:8000/v1`. Use any placeholder API key (e.g., `local`), as the harness manages the actual MaaS credentials.
 
+### Codex CLI
+The `/v1/responses` adapter supports text, function tools, and custom tools with an OpenAI-compatible chat-completions upstream. It requires a tool-capable upstream model. Built-in web search, images, stored responses, and structured output are not supported. Codex must send the full conversation history.
+
+Reasoning effort is forwarded as `reasoning_effort` when provided; upstream model/provider support varies. The adapter accepts Codex's automatic summary, reasoning context, and encrypted-reasoning requests, but cannot provide summaries or replay encrypted reasoning through Chat Completions. Thus `context = "all_turns"` cannot preserve prior reasoning, which may reduce multi-turn reasoning quality. Codex custom tools are mapped to function tools; grammar is included in the tool description, not enforced by the upstream. Namespaced tools in `additional_tools` are made available for the whole upstream request, since Chat Completions cannot represent their original position in the conversation.
+
+For a local HTTP-only instance on port 8001 (without changing an existing server):
+```bash
+source .venv/bin/activate
+python -m uvicorn local_ai_harness.app:app --host 127.0.0.1 --port 8001
+```
+
+In another terminal, launch Codex with temporary provider overrides; replace the model with the upstream model ID:
+```bash
+codex -m YOUR_UPSTREAM_MODEL \
+  -c 'model_provider="cwcodebot"' \
+  -c 'model_providers.cwcodebot.name="cwcodebot"' \
+  -c 'model_providers.cwcodebot.base_url="http://127.0.0.1:8001/v1"' \
+  -c 'model_providers.cwcodebot.wire_api="responses"' \
+  -c 'web_search="disabled"'
+```
+If harness authentication is enabled, configure the Codex provider to send a harness API key via an environment variable. Requests and relevant workspace content are forwarded to the configured upstream provider.
+
 ## 🧪 Testing
 Run the test suite:
 ```bash

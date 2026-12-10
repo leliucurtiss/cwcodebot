@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import uuid
 import re
-import asyncio
 from pathlib import Path
 from typing import Any, AsyncGenerator
 
@@ -50,6 +49,7 @@ from .app_utils import (
 from .knowledge import KnowledgeManager
 from .extraction import KnowledgeExtractor
 from .anchors import SymbolicAnchorResolver
+from .responses import from_chat_response, stream_response, to_chat_request
 
 def create_app(config_path: str | None = None, config: AppConfig | None = None, gateway: MaasGateway | None = None) -> FastAPI:
     cfg = config or load_config(config_path)
@@ -279,7 +279,7 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
     @app.post("/v1/embeddings")
     async def embeddings(req: EmbeddingsRequest) -> dict[str, Any]:
         payload = req.model_dump(exclude_none=True)
-        payload["model"] = req.model or cfg.maas.default_model
+        payload["model"] = cfg.maas.default_model
         try:
             return await maas.embeddings(payload)
         except Exception as e:
@@ -321,170 +321,37 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
 
     @app.post("/v1/responses")
     async def responses(req: ResponsesRequest) -> Any:
-        # Wrap /responses into /v1/chat/completions
-        raw_messages = []
-        if req.instructions:
-            raw_messages.append({"role": "system", "content": req.instructions})
-        
-        if req.input:
-            if isinstance(req.input, list):
-                for item in req.input:
-                    if isinstance(item, dict) and "role" in item:
-                        raw_messages.append(item)
-                    else:
-                        raw_messages.append({"role": "user", "content": str(item)})
-            else:
-                raw_messages.append({"role": "user", "content": str(req.input)})
-        
-        if not raw_messages:
-            raise HTTPException(status_code=400, detail="No input or instructions provided")
-
-        # Merge consecutive messages of the same role to satisfy strict upstream APIs
-        messages = []
-        for msg in raw_messages:
-            if not messages:
-                messages.append(msg)
-                continue
-            
-            last_msg = messages[-1]
-            if last_msg["role"] == msg["role"]:
-                last_content = last_msg.get("content", "")
-                curr_content = msg.get("content", "")
-                if isinstance(last_content, str) and isinstance(curr_content, str):
-                    last_msg["content"] = last_content + "\n\n" + curr_content
-                else:
-                    last_msg["content"] = f"{last_content}\n\n{curr_content}"
-            else:
-                messages.append(msg)
-
-        chat_req = ChatCompletionRequest(
-            model=req.model or cfg.maas.default_model,
-            messages=messages,
-            stream=req.stream
-        )
-        
-        # Call the existing chat_completions logic
-        session, built_messages, _ = await prepare_chat_context(
+        messages, options, tool_map = to_chat_request(req)
+        extras = req.model_extra or {}
+        reasoning = extras.get("reasoning")
+        if (isinstance(reasoning, dict) and (
+            reasoning.get("summary") == "auto" or reasoning.get("context") == "all_turns"
+        )) or extras.get("include"):
+            logger.warning("Responses adapter cannot provide reasoning summaries or encrypted reasoning for replay")
+        _, built_messages, _ = await prepare_chat_context(
             app.state.session_manager, app.state.memory_manager, app.state.storage, app.state.context_builder, app.state.logger,
-            chat_req.messages, None, None, [],
+            messages, None, None, [],
             knowledge_manager=app.state.knowledge_manager,
             anchor_resolver=app.state.anchor_resolver,
         )
-
         payload = {
-            "model": chat_req.model or cfg.maas.default_model,
+            "model": cfg.maas.default_model,
             "messages": built_messages,
-            "max_tokens": cfg.context.model_context_max,
-            "stream": req.stream
+            "stream": req.stream,
+            **options,
         }
-
-        # Robust cleaning and merging pipeline
-        cleaned_messages = []
-        for msg in payload["messages"]:
-            content = msg.get("content", "")
-            if not isinstance(content, str):
-                content = str(content) if content is not None else ""
-            content = content.strip()
-            if not content:
-                continue
-            clean_msg = {"role": msg["role"], "content": content}
-            if cleaned_messages:
-                last_msg = cleaned_messages[-1]
-                if last_msg["role"] == clean_msg["role"]:
-                    last_msg["content"] += "\n\n" + clean_msg["content"]
-                    continue
-            cleaned_messages.append(clean_msg)
-        
-        if cleaned_messages and cleaned_messages[0]["role"] not in {"system", "user"}:
-            while cleaned_messages and cleaned_messages[0]["role"] == "assistant":
-                cleaned_messages.pop(0)
-
-        payload["messages"] = cleaned_messages
-        logger.info(f"[Responses] Final payload messages sequence: {[m['role'] for m in payload['messages']]}")
-
         if req.stream:
-            async def stream_responses() -> AsyncGenerator[bytes, None]:
-                decoder = OpenAISSEDecoder()
-                full_content = []
-                response_id = f"resp_{uuid.uuid4().hex[:12]}"
-                item_id = f"item_{uuid.uuid4().hex[:12]}"
-                
-                try:
-                    # Use an explicit iterator to allow for heartbeat injection via asyncio.wait_for
-                    iterator = maas.stream_chat_completion(payload).__aiter__()
-                    while True:
-                        try:
-                            # Wait for a chunk from upstream, but timeout to send a heartbeat
-                            chunk = await asyncio.wait_for(iterator.__anext__(), timeout=15.0)
-                            for event in decoder.feed(chunk):
-                                if event == "[DONE]":
-                                    yield f"data: {json.dumps({'status': 'completed', 'id': response_id})}\n\n".encode()
-                                    yield b"data: [DONE]\n\n"
-                                    return
-                                try:
-                                    chunk_json = json.loads(event)
-                                    for choice in chunk_json.get("choices", []):
-                                        delta = choice.get("delta", {})
-                                        content = delta.get("content")
-                                        if content:
-                                            full_content.append(content)
-                                            resp_item = {
-                                                "id": response_id,
-                                                "object": "response",
-                                                "output": [
-                                                    {
-                                                        "id": item_id,
-                                                        "type": "message",
-                                                        "role": "assistant",
-                                                        "content": [{"type": "text", "text": content}]
-                                                    }
-                                                ]
-                                            }
-                                            yield f"data: {json.dumps(resp_item)}\n\n".encode()
-                                except json.JSONDecodeError:
-                                    continue
-                        except asyncio.TimeoutError:
-                            # Send SSE keep-alive comment to prevent idle timeout
-                            yield b": keep-alive\n\n"
-                        except StopAsyncIteration:
-                            # Upstream finished without [DONE] event
-                            yield f"data: {json.dumps({'status': 'completed', 'id': response_id})}\n\n".encode()
-                            yield b"data: [DONE]\n\n"
-                            return
-                except Exception as e:
-                    logger.error(f"[Responses Stream] Error: {e}")
-                    yield f"data: {json.dumps({'error': str(e)})}\n\n".encode()
-
-            return StreamingResponse(stream_responses(), media_type="text/event-stream")
-
+            payload["stream_options"] = {"include_usage": True}
+            return StreamingResponse(stream_response(maas, payload, logger, tool_map), media_type="text/event-stream")
         response = await maas.chat_completion(payload)
-        choice = response.get("choices", [{}])[0]
-        message = choice.get("message", {})
-        content = message.get("content", "")
-
-        return {
-            "id": f"resp_{uuid.uuid4().hex[:12]}",
-            "object": "response",
-            "status": "completed",
-            "output": [
-                {
-                    "id": f"item_{uuid.uuid4().hex[:12]}",
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [
-                        { "type": "text", "text": content }
-                    ]
-                }
-            ],
-            "usage": response.get("usage", {})
-        }
+        return from_chat_response(response, payload["model"], tool_map)
 
     @app.post("/v1/completions")
     async def completions(req: CompletionRequest) -> dict[str, Any]:
         prompt = req.prompt
         # Wrap the completion prompt into a chat request
         chat_payload = {
-            "model": req.model or cfg.maas.default_model,
+            "model": cfg.maas.default_model,
             "messages": [
                 {"role": "user", "content": prompt}
             ],
@@ -540,7 +407,7 @@ def create_app(config_path: str | None = None, config: AppConfig | None = None, 
         )
 
         payload = req.model_dump(exclude_none=True)
-        payload["model"] = req.model or cfg.maas.default_model
+        payload["model"] = cfg.maas.default_model
         payload["max_tokens"] = cfg.context.model_context_max
         payload["messages"] = built_messages
         # print(f"TRACE: Payload keys: {list(payload.keys())}")

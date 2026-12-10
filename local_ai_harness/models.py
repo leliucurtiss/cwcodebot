@@ -35,7 +35,7 @@ class ResponsesRequest(BaseModel):
     model: str | None = None
     instructions: str | None = None
     tools: list[Any] | None = None
-    input: list[Any] | None = None
+    input: str | list[Any] | None = None
     stream: bool = False
 
     model_config = ConfigDict(extra="allow")

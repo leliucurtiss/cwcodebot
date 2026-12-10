@@ -17,7 +17,7 @@ fi
 
 export PYTHONUNBUFFERED=1
 
-exec gunicorn \
+exec python -m gunicorn \
   -w 4 \
   -k uvicorn.workers.UvicornWorker \
   --bind "$HOST:$PORT" \
